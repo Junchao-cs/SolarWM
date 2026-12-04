@@ -62,7 +62,7 @@ def run(args):
             triton=importlib.metadata.version("triton"), cuda=torch.version.cuda,
             compute_capability=str(torch.cuda.get_device_capability(device))),
         inference=dict(sp_size=8, dtype="bfloat16", latent_height=48, latent_width=84,
-            denoise_steps=4, attention_backend="memory-fa2-cudnn", emulate_precision_casts=False,
+            denoise_steps=4, attention_backend="memory-fa2-cudnn-long-fa4", emulate_precision_casts=False,
             prompt_min=1000, prompt_max=2048, camera_policy="local-memory-window",
             request_gc=config.get("request_gc", "freeze")))
     compiler_cache = CompilerCache(Path(config["cache_directory"]), key=key, rank=rank)

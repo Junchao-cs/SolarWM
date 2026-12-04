@@ -7,11 +7,11 @@ import time
 
 from deploy.solar_wm.shared.runtime.scene_math import NativeSceneMath
 from deploy.solar_wm.shared.runtime.navigation import NavigationCamera
-from .configuration import file_sha256
+from .configuration import file_sha256, validate_prompt_length
 from .camera_window import local_window
 from .compiler import create_compiler
-from .operators import OperatorProfile, ResidentPhaseOptimizations, MetadataRebuildPhasePins
-from ..acceleration.graph.resident import ResidentFullStudentRuntime
+from ..acceleration.operators.portable import PortableOperators
+from ..acceleration.graph.resident_prefix import PrefixResidentRuntime
 
 
 class Engine(NativeSceneMath):
@@ -64,27 +64,12 @@ class Engine(NativeSceneMath):
         from ..acceleration.compile.cache import MetadataRebuildBudget
         self.cache_reuse = MetadataRebuildBudget(0) if deployment.get("dit_cache_seed") else None
         self.dynamic_evidence = self.compiler.evidence
-        self.full_resident = ResidentFullStudentRuntime(device=device,
+        self.full_resident = PrefixResidentRuntime(device=device,
             emit=self.dynamic_evidence.emit, capacity=deployment["graph_capacity"])
-        self.steady_optim = self.pins = None
-        if deployment["acceleration"] == "tuned" and deployment.get("operator_profile"):
-            # An explicit build profile is required. Never silently claim the
-            # untuned cold compiler is the previously qualified tuned recipe.
-            fields = json.loads(Path(deployment["operator_profile"]).read_text())
-            profile = OperatorProfile(**{k: Path(v) for k, v in fields.items()})
-            self.steady_optim = ResidentPhaseOptimizations(profile=profile, rank=rank,
-                device=device, emit=self.dynamic_evidence.emit,
-                inductor_cache=compiler_cache.root / "dit/inductor",
-                triton_cache=compiler_cache.root / "dit/triton", rebuild_metadata=True)
-            self.pins = MetadataRebuildPhasePins(rank, profile.seed, profile.alternative,
-                                                 self.dynamic_evidence.emit)
-            self.pins.set_variant("B")
-        elif deployment["acceleration"] == "tuned":
-            from ..acceleration.operators.portable import PortableOperators
-            self.steady_optim = PortableOperators(rank=rank, device=device,
-                cache=compiler_cache.root / "operators", emit=self.dynamic_evidence.emit,
-                control_group=control_group)
-            self.compiler.operators = self.steady_optim
+        self.steady_optim = PortableOperators(rank=rank, device=device,
+            cache=compiler_cache.root / "operators", emit=self.dynamic_evidence.emit,
+            control_group=control_group)
+        self.compiler.operators = self.steady_optim
         torch.cuda.synchronize(device)
 
     def select_scene(self, record):
@@ -100,8 +85,7 @@ class Engine(NativeSceneMath):
             raise RuntimeError("healthy engine and selected scene required")
         with safe_open(self.condition["path"], framework="numpy") as source:
             length = source.get_slice("prompt_embeds").get_shape()[-2]
-        if not 1000 <= length <= 1300:
-            raise ValueError("actual prompt length outside supported 1000..1300 domain")
+        validate_prompt_length(length)
         self.session_count += 1
         self.dynamic_evidence.scene = self.condition["scene_id"]
         self.dynamic_evidence.sequence = self.session_count
@@ -111,8 +95,7 @@ class Engine(NativeSceneMath):
         self.camera = NavigationCamera(self.camera)
         self.navigation_speeds = (1., 1.)
         self.compiler.begin_scene_checks(self.request_dist, self.request_group)
-        if self.steady_optim:
-            self.steady_optim.bind_request(self.inputs)
+        self.steady_optim.bind_request(self.inputs)
         self.full_resident.begin_session(key=self.layout_key, engine=self,
                                         rotaries=self.owners.core.rotaries)
 
@@ -172,9 +155,7 @@ class Engine(NativeSceneMath):
                          if self.cache_reuse else nullcontext())
             with self.compiler_cache.installed("dit"), torch.no_grad(), reuse, aot_reuse, local_window(self.inputs.camera_viewmats, index):
                 if index < 5:
-                    history_operators = (self.compiler.operators.installed()
-                                         if self.compiler.operators else nullcontext())
-                    with history_operators, self.pins if self.pins else nullcontext():
+                    with self.compiler.operators.installed():
                         for ordinal, timestep in enumerate(self.schedule.timesteps):
                             x0 = sgf_rollout.h3_student_forward(self.model, self.inputs, current,
                                 timestep, chunk_index=index, cache=self.cache)
@@ -188,7 +169,7 @@ class Engine(NativeSceneMath):
                         sgf_rollout.h3_student_forward(self.model, self.inputs, final,
                             current.new_tensor(1.), chunk_index=index, cache=self.cache, commit_cache=True)
                 else:
-                    with self.steady_optim.installed() if self.steady_optim else nullcontext():
+                    with self.steady_optim.installed():
                         final = self.full_resident.step(engine=self, compiler=self.compiler, noisy=current)
             torch.cuda.synchronize(self.device)
             self.index += 1
@@ -212,7 +193,7 @@ class Engine(NativeSceneMath):
             scene_id=self.condition["scene_id"], compiler_calls=dict(
                 (str(k), v) for k, v in self.compiler.backend_calls.items()),
             graphs=self.full_resident.report(), acceleration=self.deployment["acceleration"],
-            operators=self.steady_optim.report() if self.steady_optim else None)
+            operators=self.steady_optim.report())
         if self.prior_forward_present:
             self.base.forward = self.prior_forward
         else:

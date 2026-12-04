@@ -4,6 +4,13 @@ The shared service supplies the player and static assets. Importing this
 module does not import its model worker or its acceleration implementation.
 Authentication and leases remain responsibilities of the shared gateway.
 """
-from deploy.solar_wm.web.server import serve
+from pathlib import Path
+from deploy.solar_wm.web.server import serve as serve_web
+from .preparation_progress import PreparationProgress
 
 __all__ = ["serve"]
+
+
+def serve(state, output):
+    progress = PreparationProgress(Path(output).parent, state.row["deployment_id"])
+    return serve_web(state, output, preparation_progress=progress)

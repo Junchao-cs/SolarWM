@@ -40,7 +40,7 @@ def cache_key(*, sources_sha256, runtime, inference):
         or type(inference["latent_height"]) is not int or inference["latent_height"] != 48
         or type(inference["latent_width"]) is not int or inference["latent_width"] != 84
         or type(inference["denoise_steps"]) is not int or inference["denoise_steps"] != 4
-        or inference["attention_backend"] != "video_sdpa"
+        or inference["attention_backend"] != "video_sdpa_steady_fa4"
         or type(inference["emulate_precision_casts"]) is not bool
         or type(inference["prompt_min"]) is not int or inference["prompt_min"] != 1000
         or type(inference["prompt_max"]) is not int or inference["prompt_max"] != 1300
