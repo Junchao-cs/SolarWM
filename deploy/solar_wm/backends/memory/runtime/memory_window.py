@@ -1,10 +1,4 @@
-"""Local-window camera coordinates for Memory-conditioned generation.
-
-Global trajectory/retrieval remain unchanged. One bounded set (anchor, selected
-bank, W5 history, current) shares the old recent-window translation origin for
-all four denoises and refresh. Nonlinear PRoPE makes this different from the
-upstream global-origin policy; retrieval still uses the global trajectory.
-"""
+"""Keep retrieval global and rebase only the current video window, not the anchor or bank."""
 from contextlib import contextmanager
 
 def participating_rows(index, selected):
@@ -24,26 +18,11 @@ def participating_rows(index, selected):
 
 @contextmanager
 def local_memory_window(views, index, selected):
-    import torch
-    (start, stop, rows) = participating_rows(index, selected)
-    if views.ndim != 4 or views.shape[0] != 1 or tuple(views.shape[-2:]) != (4, 4) or (views.dtype != torch.float32) or views.requires_grad or (views.shape[1] < stop):
-        raise ValueError('complete B1 FP32 inference camera table required')
-    if index <= 5:
-        yield dict(active=False, rows=(), origin_row=None)
-        return
-    ids = torch.tensor(rows, device=views.device, dtype=torch.long)
-    with torch.no_grad():
-        chosen = views.index_select(1, ids)
-        first = views[:, start]
-        origin = -(first[:, :3, :3].transpose(-1, -2) @ first[:, :3, 3:4])
-        original = chosen[..., :3, 3].clone()
-        translation = original + (chosen[..., :3, :3] @ origin[:, None]).squeeze(-1)
-        views[..., :3, 3].index_copy_(1, ids, translation)
-    try:
-        yield dict(active=True, rows=rows, origin_row=start)
-    finally:
-        with torch.no_grad():
-            views[..., :3, 3].index_copy_(1, ids, original)
+    from deploy.solar_wm.shared.runtime.camera_window import local_window
+    start, stop, _ = participating_rows(index, selected)
+    with local_window(views, index):
+        yield dict(active=index > 5, rows=range(start, stop) if index > 5 else (),
+                   origin_row=start if index > 5 else None)
 
 def select_global(forward, index):
     """Same native selector and inputs, evaluated before local camera mutation."""

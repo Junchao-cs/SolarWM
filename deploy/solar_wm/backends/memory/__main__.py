@@ -36,7 +36,7 @@ def main():
         if not shutil.which(config.get("ffmpeg", "ffmpeg")):
             raise RuntimeError("FFmpeg is not available")
         versions = {n: importlib.metadata.version(n) for n in
-                    ("torch", "triton", "diffusers", "transformers", "peft", "safetensors")}
+                    ("torch", "triton", "diffusers", "transformers", "peft", "safetensors", "flash-attn-4")}
         if config.get("streamrender_weights"):
             # gemm_act loads this lazily on its first real FFN. Resolve it
             # before paying for eight-rank model loading / DiT preparation.

@@ -24,7 +24,7 @@ def installed(base):
         stack.enter_context(canonical_all_gather(enabled=True))
         stack.enter_context(canonical_prope_import(enabled=True))
         stack.enter_context(canonical_refiner_backend(base.token_refiner, enabled=True, expected_backend='flash'))
-        stack.enter_context(helper_binding(model, attention.segment))
+        stack.enter_context(helper_binding(model, attention.video_segment))
         stack.enter_context(attention.installed())
         original = window.Window
         expected = {}

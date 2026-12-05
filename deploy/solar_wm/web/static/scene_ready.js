@@ -5,9 +5,9 @@
   const eta=new window.SolarWMPreparationETA();
   let sending=false, sentScene=null, localError=null,preparationPending=false;
   const previousRefresh=window.refreshGalleryState;
-  const labels={queued:'等待后台准备',encoding:'正在准备图片与 Prompt',initializing:'正在初始化场景',
-    compiling:'正在编译共享模型',warming:'正在后台预热',capturing:'正在抓取 Graph',steady:'正在确认稳态',failed:'场景准备失败',
-    cancelled:'已取消准备'};
+  const labels={queued:'Waiting for preparation',encoding:'Preparing image and prompt',initializing:'Initializing scene',
+    compiling:'Compiling the shared model',warming:'Warming up',capturing:'Capturing Graph',steady:'Checking steady state',failed:'Scene preparation failed',
+    cancelled:'Preparation cancelled'};
   function render(){
     if(typeof lastStatus==='undefined'||!lastStatus)return;
     const s=lastStatus,p=s.scene_preparation,match=p?.scene_id===selected();
@@ -16,7 +16,7 @@
     const busy=!!p?.busy, ready=!!(s.ready&&!s.error&&match&&p.ready);
     const show=!s.active&&!s.start_pending&&(!ready||busy);
     $('start').disabled=!ready||s.active||s.start_pending||busy||sending;
-    $('start').textContent=busy||sending?'准备中…':'开始生成';
+    $('start').textContent=busy||sending?'Preparing…':'Start generation';
     $('prepareOverlay').hidden=!show;
     $('roamTimer').hidden=show||(!s.active&&!s.video_ready);
     $('prepareOverlay').setAttribute('aria-busy',String(busy||sending||!s.ready));
@@ -24,17 +24,17 @@
     const mismatch=!!(s.ready&&!s.active&&!s.start_pending&&!busy&&!sending&&!match);
     const needsPrepare=!!(s.ready&&!s.active&&!s.start_pending&&!busy&&!sending&&!ready);
     if(match&&(p.ready||p.busy))localError=null;
-    $('prepareTitle').textContent=s.error?'服务异常':localError?'准备请求失败':!s.ready?'模型启动预热中':busy?(match?(labels[p.stage]||'正在准备场景'):'其他场景正在准备'):failed?labels[p.stage]:mismatch?'所选场景尚未就绪':sending?'正在提交场景':'所选场景尚未就绪';
-    const startupLabel='首次启动需要加载模型与缓存，请稍候';
-    $('prepareEstimate').textContent=s.error||localError||(failed?(p.error||'可以重新准备'):
+    $('prepareTitle').textContent=s.error?'Service error':localError?'Preparation request failed':!s.ready?'Warming up the model':busy?(match?(labels[p.stage]||'Preparing scene'):'Another scene is being prepared'):failed?labels[p.stage]:mismatch?'Selected scene is not ready':sending?'Submitting scene':'Selected scene is not ready';
+    const startupLabel='Loading the model and caches for startup. Please wait.';
+    $('prepareEstimate').textContent=s.error||localError||(failed?(p.error||'You can prepare again'):
       !s.ready?startupLabel:
       busy?(estimate.remaining==null?
-        '正在估算剩余时间；首次启动可能需要较长时间':
-        estimate.overrun?'已超过参考时间，仍在准备':
-        '预计还需约 '+Math.max(1,Math.ceil(estimate.remaining))+' 秒'+
-          (estimate.source==='reference'?'（参考估计）':'')):
-        mismatch?(sentScene===selected()?'服务的当前场景已切换，请重新准备所选首帧':'点击准备所选首帧'):
-        sending?'等待服务器确认…':'点击重新准备');
+        'Estimating time remaining; first startup can take longer.':
+        estimate.overrun?'Taking longer than estimated; still preparing':
+        'Estimated time remaining: about '+Math.max(1,Math.ceil(estimate.remaining))+' s'+
+          (estimate.source==='reference'?' (reference estimate)':'')):
+        mismatch?(sentScene===selected()?'The server scene changed. Prepare your selected scene again.':'Click to prepare the selected scene'):
+        sending?'Waiting for server confirmation…':'Click to prepare again');
     if((busy||awaitingPreparation)&&s.ready&&s.vae_options_ready&&!s.error&&!localError){
       const chunks=!awaitingPreparation&&Number.isInteger(p.chunk)&&p.warmup_min_chunks>0&&
         !['queued','encoding','initializing'].includes(p.stage)?
@@ -47,9 +47,9 @@
     }
     $('prepareCancel').hidden=!busy||!!s.error;
     $('prepareCancel').disabled=!!p?.cancel_requested;
-    $('prepareCancel').textContent=p?.cancel_requested?'正在取消…':'取消准备';
+    $('prepareCancel').textContent=p?.cancel_requested?'Cancelling…':'Cancel';
     $('prepareRetry').hidden=!!s.error||!(failed||localError||needsPrepare);
-    $('prepareRetry').textContent=mismatch?'准备所选场景':'重新准备';
+    $('prepareRetry').textContent=mismatch?'Prepare scene':'Retry';
     $('prepareRetry').disabled=busy||sending;
     const progress=window.solarwmPreparationProgress?.(s);
     if(progress&&busy&&!s.error&&!localError){
@@ -58,8 +58,8 @@
       $('compactStatus').textContent=progress.title;
     }
     document.querySelector('.prepare-spinner').hidden=!!(s.error||failed||localError||needsPrepare);
-    if(show){$('compactFps').hidden=true;$('stateBadge').textContent=s.error?'异常':failed||needsPrepare?'未就绪':'准备中';}
-    if(match&&ready)$('sceneNote').textContent='场景已就绪';
+    if(show){$('compactFps').hidden=true;$('stateBadge').textContent=s.error?'Error':failed||needsPrepare?'Not ready':'Preparing';}
+    if(match&&ready)$('sceneNote').textContent='Scene ready';
   }
   window.refreshGalleryState=()=>{previousRefresh?.();render();};
   window.prepareSelectedScene=async()=>{
@@ -99,16 +99,16 @@
   const panel=document.createElement('div');
   panel.id='vaeSelectorPanel';panel.hidden=true;
   panel.innerHTML=`
-    <div class="vae-heading"><span id="vaeBackendTitle">VAE 解码器</span><small id="vaeBackendNote"></small></div>
+    <div class="vae-heading"><span id="vaeBackendTitle">VAE decoder</span><small id="vaeBackendNote"></small></div>
     <input id="vaeBackend" type="hidden" value="current">
     <div class="vae-options" role="radiogroup" aria-labelledby="vaeBackendTitle" aria-describedby="vaeBackendNote">
       <label class="vae-choice">
-        <input type="radio" name="h3VaeBackend" value="current" checked aria-label="现用 VAE">
-        <span class="vae-card"><span class="vae-copy"><strong>现用 VAE</strong><small>原版解码器</small></span><span class="vae-check" aria-hidden="true"></span></span>
+        <input type="radio" name="h3VaeBackend" value="current" checked aria-label="Optimized Native VAE">
+        <span class="vae-card"><span class="vae-copy"><strong>Optimized Native VAE</strong><small>Accelerated native decoder</small></span><span class="vae-check" aria-hidden="true"></span></span>
       </label>
       <label class="vae-choice">
         <input type="radio" name="h3VaeBackend" value="streamrender" aria-label="StreamRender VAE">
-        <span class="vae-card"><span class="vae-copy"><span class="vae-name"><strong>StreamRender</strong><span class="vae-speed-badge">Faster</span></span><small>新版解码器</small></span><span class="vae-check" aria-hidden="true"></span></span>
+        <span class="vae-card"><span class="vae-copy"><span class="vae-name"><strong>StreamRender</strong><span class="vae-speed-badge">Faster</span></span><small>New decoder</small></span><span class="vae-check" aria-hidden="true"></span></span>
       </label>
     </div>`;
   const style=document.createElement('style');
@@ -161,7 +161,7 @@
     const locked=!!(s.active||s.start_pending||s.scene_preparation?.busy);
     selected.disabled=locked||!s.vae_options_ready;
     if((s.active||s.start_pending)&&['current','streamrender'].includes(s.vae_backend))selected.value=s.vae_backend;
-    note.textContent=!s.vae_options_ready?'解码器预热中':locked?'结束生成后可切换':'选择后开始生成';
+    note.textContent=!s.vae_options_ready?'Warming up the decoder':locked?'Switch after stopping':'Select before starting';
     sync();
   }
   choices.forEach(input=>input.addEventListener('change',()=>{
