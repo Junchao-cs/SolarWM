@@ -111,6 +111,14 @@ class Engine(MemoryEngine):
         self.warmed = self.capture_enabled = False
         self.gc_owner = RequestGC(self.run/f'gc-rank{self.rank}.jsonl',
             lambda: dict(session=self.session_count, chunk=self.index, rank=self.rank), exclusive_process=True)
+        import torch
+        from .compute import install_compute
+        from ..acceleration.cache.execution import Owner
+        if torch.cuda.get_device_capability(self.device)[0] != 10:
+            raise ValueError('Memory acceleration requires the validated SM100 GPU family')
+        self.compute = install_compute(self)
+        self.execution = Owner(self, self.accel_cache.root)
+        self.execution.install()
 
     def select_scene(self, record):
         import torch.distributed as dist
@@ -136,6 +144,7 @@ class Engine(MemoryEngine):
         self.domain = self.domains.acquire(key, lambda: Shape(memory_rollout_layout(
             tags, 5, self.inputs.audio_rows.shape[1]//2, self.device, height=48, width=84)))
         self.memory_forward.layouts[5] = self.domain.layout
+        self.execution.begin(self.domain)
         self.query_compiler.begin_request()
         if self.full_compiler is not None:
             self.full_compiler.begin_request()
@@ -217,6 +226,10 @@ class Engine(MemoryEngine):
                     if self.route is None:
                         self.begin_route()
                     self.capture_enabled = index >= 7
+                    # On a warm shape, verify this request's newly filled data before
+                    # replaying an existing graph that references its fixed addresses.
+                    if (index == 7 and self.domain.graph.phase is not None and not self.execution.proved):
+                        self.capture_enabled = False
                     latent, _ = super().generate()
         torch.cuda.synchronize(self.device)
         elapsed = (time.perf_counter()-start)*1000
@@ -250,7 +263,7 @@ class Engine(MemoryEngine):
             self.end_route()
             torch.cuda.synchronize(self.device)
             report = dict(chunks=self.index, dit_ms=self.session_times, rows=self.rows, memory=self.memory_identity,
-                          retrieval=self.memory_forward.records, camera_policy='local-memory-window',
+                          retrieval=self.memory_forward.records, camera_policy='active-window-fixed-anchor',
                           full_compiler=None if self.full_compiler is None else self.full_compiler.report(),
                           query_compiler=self.query_compiler.calls, graph=self.warmed,
                           phases=phases, domains=self.domains.report())
@@ -289,4 +302,5 @@ class Engine(MemoryEngine):
             self.process_scope.close()
             super().close()
         finally:
+            self.execution.close()
             self.gc_owner.close()

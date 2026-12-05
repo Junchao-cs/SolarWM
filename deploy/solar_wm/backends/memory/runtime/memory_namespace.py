@@ -4,7 +4,7 @@ import json
 
 
 def cache_key(*, sources_sha256, runtime, inference):
-    if inference['attention_backend'] != 'memory-fa2-cudnn':
+    if inference['attention_backend'] != 'memory-fa2-cudnn-long-fa4':
         raise ValueError('packaged Memory attention namespace required')
     record = dict(schema='memory-accelerated-package-v1', sources_sha256=sources_sha256,
                   runtime=runtime, inference=inference,

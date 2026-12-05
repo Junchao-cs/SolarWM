@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -84,14 +84,14 @@
     #keys .key{min-width:0;padding:3px;display:flex;flex-direction:row;gap:5px;justify-content:center;align-items:center;touch-action:none;background:#f8f6f0;border-color:#d8c9aa;color:var(--solar-navy);font-size:14px;line-height:1.1;box-shadow:0 3px 0 #e8dfca}
     #keys .key::after{display:inline;font-size:11px;color:#7c8790;font-weight:500;white-space:nowrap}
     #keys .key.down{background:#eee6d4;border-color:var(--solar-gold);box-shadow:0 1px 0 var(--solar-gold);transform:translateY(2px)}
-    #keys .key:nth-child(1){grid-column:2;grid-row:1}#keys .key:nth-child(1)::after{content:"前进"}
-    #keys .key:nth-child(2){grid-column:1;grid-row:2}#keys .key:nth-child(2)::after{content:"左移"}
-    #keys .key:nth-child(3){grid-column:2;grid-row:2}#keys .key:nth-child(3)::after{content:"后退"}
-    #keys .key:nth-child(4){grid-column:3;grid-row:2}#keys .key:nth-child(4)::after{content:"右移"}
-    #keys .key:nth-child(5){grid-column:2;grid-row:4}#keys .key:nth-child(5)::after{content:"抬头"}
-    #keys .key:nth-child(6){grid-column:1;grid-row:5}#keys .key:nth-child(6)::after{content:"左转"}
-    #keys .key:nth-child(7){grid-column:2;grid-row:5}#keys .key:nth-child(7)::after{content:"低头"}
-    #keys .key:nth-child(8){grid-column:3;grid-row:5}#keys .key:nth-child(8)::after{content:"右转"}
+    #keys .key:nth-child(1){grid-column:2;grid-row:1}#keys .key:nth-child(1)::after{content:"Forward"}
+    #keys .key:nth-child(2){grid-column:1;grid-row:2}#keys .key:nth-child(2)::after{content:"Left"}
+    #keys .key:nth-child(3){grid-column:2;grid-row:2}#keys .key:nth-child(3)::after{content:"Back"}
+    #keys .key:nth-child(4){grid-column:3;grid-row:2}#keys .key:nth-child(4)::after{content:"Right"}
+    #keys .key:nth-child(5){grid-column:2;grid-row:4}#keys .key:nth-child(5)::after{content:"Look up"}
+    #keys .key:nth-child(6){grid-column:1;grid-row:5}#keys .key:nth-child(6)::after{content:"Turn left"}
+    #keys .key:nth-child(7){grid-column:2;grid-row:5}#keys .key:nth-child(7)::after{content:"Look down"}
+    #keys .key:nth-child(8){grid-column:3;grid-row:5}#keys .key:nth-child(8)::after{content:"Turn right"}
     .details{padding:0 18px;color:#667583;font-size:12px;line-height:1.5}
     .details summary{padding:14px 0;cursor:pointer;font-weight:700;color:var(--solar-navy)}
     .details summary:focus:not(:focus-visible){outline:none}
@@ -124,9 +124,9 @@
 <script src="/runtime-config.js"></script>
 </head>
 <body><div class="shell">
-  <header class="top"><div class="brand"><h1>SolarWM-H3</h1></div><span id="badge" hidden></span><span id="stateBadge">连接中</span></header>
+  <header class="top"><div class="brand"><h1>SolarWM-H3</h1></div><span id="badge" hidden></span><span id="stateBadge">Connecting</span></header>
   <main class="workspace">
-    <section class="viewer" aria-label="实时画面">
+    <section class="viewer" aria-label="Live view">
       <div class="preview">
         <div id="prepareOverlay" class="prepare-overlay" role="status" aria-live="polite" hidden>
           <!-- Display-only placeholder image; never a model input. -->
@@ -134,38 +134,38 @@
           <div class="prepare-card">
             <span class="prepare-spinner" aria-hidden="true"></span>
             <div class="prepare-copy">
-              <strong id="prepareTitle">正在准备场景</strong>
-              <small id="prepareEstimate">正在估算等待时间…</small>
+              <strong id="prepareTitle">Preparing scene</strong>
+              <small id="prepareEstimate">Estimating wait time…</small>
             </div>
-            <button id="prepareCancel" type="button">取消准备</button>
-            <button id="prepareRetry" type="button" hidden>重新准备</button>
+            <button id="prepareCancel" type="button">Cancel</button>
+            <button id="prepareRetry" type="button" hidden>Retry</button>
           </div>
         </div>
         <img id="screen" src="/solar_teaser.png" alt="SolarWM Teaser">
         <video id="live" muted autoplay playsinline preload="none" hidden></video>
         <video id="replay" controls playsinline preload="none" poster="/first.png" hidden></video>
         <div id="fpsOverlay" aria-hidden="true"></div>
-        <div id="compactFps" class="live-pill">准备中</div>
+        <div id="compactFps" class="live-pill">Preparing</div>
         <div id="roamTimer" class="roam-timer" role="timer" aria-label="Elapsed generation time" title="Elapsed real time since generation was accepted, excluding observed pauses. Stops when generation ends.">Runtime 00:00</div>
       </div>
-      <div class="viewer-foot"><span id="compactStatus">等待模型就绪</span><label class="resolution" for="previewResolution">画质 <select id="previewResolution"><option value="full" selected>原始 1344×768</option><option value="half">流畅 672×384</option></select></label></div>
+      <div class="viewer-foot"><span id="compactStatus">Waiting for the model</span><label class="resolution" for="previewResolution">Quality <select id="previewResolution"><option value="full" selected>Original 1344×768</option><option value="half">Reduced 672×384</option></select></label></div>
     </section>
-    <aside class="side-panel" aria-label="操作面板">
-    <section class="scene-prompt" id="scenePromptPanel" hidden><label for="scenePrompt" id="sceneLabel">所选首帧 · Prompt</label><textarea id="scenePrompt" readonly aria-label="首帧对应的 Prompt"></textarea><div class="scene-note"><span id="sceneNote">选择后自动准备</span><button id="returnDefault">返回默认场景</button></div></section>
-    <div class="actions"><button id="start" disabled>开始生成</button><button id="pause" disabled>暂停</button><button id="resume" disabled>继续</button><button id="stop" disabled>结束生成</button><a class="button" id="download" href="/video" hidden>下载视频</a></div>
-    <section class="controls" aria-label="镜头控制"><div class="section-title"><h2>镜头控制</h2><span>键盘或点按</span></div><div id="keys"></div>
+    <aside class="side-panel" aria-label="Controls">
+    <section class="scene-prompt" id="scenePromptPanel" hidden><label for="scenePrompt" id="sceneLabel">Selected image · Prompt</label><textarea id="scenePrompt" readonly aria-label="Prompt for the selected image"></textarea><div class="scene-note"><span id="sceneNote"></span><button id="returnDefault">Default scene</button></div></section>
+    <div class="actions"><button id="start" disabled>Start generation</button><button id="pause" disabled>Pause</button><button id="resume" disabled>Resume</button><button id="stop" disabled>Stop generation</button><a class="button" id="download" href="/video" hidden>Download video</a></div>
+    <section class="controls" aria-label="Camera controls"><div class="section-title"><h2>Camera controls</h2><span>Keyboard or touch</span></div><div id="keys"></div>
       <div class="speed-controls">
-        <label for="moveSpeed">移动速度 <output id="moveSpeedValue">1.0×</output></label>
-        <input id="moveSpeed" type="range" min="0" max="10" step="0.1" value="1" aria-label="移动速度">
-        <label for="turnSpeed">转向速度 <output id="turnSpeedValue">1.0×</output></label>
-        <input id="turnSpeed" type="range" min="0" max="3" step="0.1" value="1" aria-label="转向速度">
-        <div class="control-foot"><span>↑↓←→ 移动 · 空格升 · Shift 降</span><button id="allIdle" type="button">松开全部</button></div>
-        <span id="speedState" role="status">下一个生成块生效</span>
+        <label for="moveSpeed">Move speed <output id="moveSpeedValue">1.0×</output></label>
+        <input id="moveSpeed" type="range" min="0" max="10" step="0.1" value="1" aria-label="Move speed">
+        <label for="turnSpeed">Turn speed <output id="turnSpeedValue">1.0×</output></label>
+        <input id="turnSpeed" type="range" min="0" max="3" step="0.1" value="1" aria-label="Turn speed">
+        <div class="control-foot"><span>↑↓←→ Move · Space up · Shift down</span><button id="allIdle" type="button">Release keys</button></div>
+        <span id="speedState" role="status">Applies to the next chunk</span>
       </div></section>
-    <details class="details"><summary>运行详情</summary><div id="metrics">等待模型就绪</div><p id="previewState">等待预览</p><p>可持续生成，结束后可下载视频。</p></details>
+    <details class="details"><summary>Details</summary><div id="metrics">Waiting for the model</div><p id="previewState">Waiting for preview</p><p>Generate continuously. Download the video when finished.</p></details>
     </aside>
   </main>
-  <section class="gallery" aria-label="首帧图片库">
+  <section class="gallery" aria-label="Scene gallery">
     <details class="scene-upload"><summary>Your image + prompt</summary>
       <form id="uploadSceneForm">
         <label>Image · PNG / JPEG / WebP, up to 8 MiB<input id="uploadImage" type="file" accept="image/png,image/jpeg,image/webp"></label>
@@ -173,9 +173,9 @@
         <div class="upload-actions"><button type="submit">Prepare scene</button><button id="useSelectedImage" type="button">Use selected image</button><span id="uploadMessage" role="status"></span></div>
       </form>
     </details>
-    <div class="gallery-head"><h2>选择首帧</h2><span id="galleryCount">加载中</span><input id="gallerySearch" type="search" placeholder="搜索场景" aria-label="搜索场景"></div>
+    <div class="gallery-head"><h2>Choose a scene</h2><span id="galleryCount">Loading</span><input id="gallerySearch" type="search" placeholder="Search scenes" aria-label="Search scenes"></div>
     <div class="gallery-grid" id="galleryGrid"></div>
-    <div class="gallery-pages"><button id="galleryPrev">上一页</button><span id="galleryPage"></span><button id="galleryNext">下一页</button></div>
+    <div class="gallery-pages"><button id="galleryPrev">Previous</button><span id="galleryPage"></span><button id="galleryNext">Next</button></div>
   </section>
 </div>
 <script src="/live_preview.js"></script>
@@ -189,18 +189,18 @@
       const s=lastStatus;
       const badge=document.getElementById('stateBadge');
       badge.title=s.error||'';
-      badge.textContent=s.error?'异常':s.scene_preparing?'准备首帧':s.start_pending?'启动中':!s.ready?'准备中':s.paused?'已暂停':s.active&&!s.frames?'准备首块':s.active?'生成中':'已就绪';
-      if(s.scene_preparing){compactStatus.textContent='正在编码首帧和 Prompt';compactFps.hidden=true;return}
-      if(s.scene_error){compactStatus.textContent='场景准备失败：'+s.scene_error;return}
-      if(window.gallerySelection&&window.galleryPreview){compactStatus.textContent='首帧预览 · 原图 '+window.gallerySelection.width+' × '+window.gallerySelection.height;compactFps.hidden=true;return}
-      if(s.error){compactStatus.textContent='生成中断 · 查看运行详情';compactFps.textContent='已中断';return}
-      if(!s.ready){compactStatus.textContent='启动预热 '+(s.warmup_chunk??0)+'/'+(s.warmup_total??12)+' · 尚未生成画面';compactFps.textContent='预热中';return}
-      if(s.active&&!s.frames){compactStatus.textContent='正在生成首块';compactFps.hidden=true;return}
-      compactStatus.textContent=s.active?(s.stop_requested?'正在结束 · ':'第 '+s.chunk+' 块 · ')+s.frames+' 帧':s.video_ready?'已完成 · '+s.frames+' 帧':'已就绪 · 可以开始';
+      badge.textContent=s.error?'Error':s.scene_preparing?'Preparing image':s.start_pending?'Starting':!s.ready?'Preparing':s.paused?'Paused':s.active&&!s.frames?'Preparing first chunk':s.active?'Generating':'Ready';
+      if(s.scene_preparing){compactStatus.textContent='Encoding image and prompt';compactFps.hidden=true;return}
+      if(s.scene_error){compactStatus.textContent='Scene preparation failed: '+s.scene_error;return}
+      if(window.gallerySelection&&window.galleryPreview){compactStatus.textContent='Image preview · Original '+window.gallerySelection.width+' × '+window.gallerySelection.height;compactFps.hidden=true;return}
+      if(s.error){compactStatus.textContent='Generation interrupted · See details';compactFps.textContent='Interrupted';return}
+      if(!s.ready){compactStatus.textContent='Startup warmup '+(s.warmup_chunk??0)+'/'+(s.warmup_total??12)+' · no frames generated yet';compactFps.textContent='Warming up';return}
+      if(s.active&&!s.frames){compactStatus.textContent='Generating the first chunk';compactFps.hidden=true;return}
+      compactStatus.textContent=s.active?(s.stop_requested?'Stopping · ':'Chunk '+s.chunk+' · ')+s.frames+' frames':s.video_ready?'Completed · '+s.frames+' frames':'Ready · You can start';
       const shown=typeof shownFps==='function'?shownFps(performance.now()):0;
       const generated=typeof chunkGeneratedFps==='function'?chunkGeneratedFps(performance.now()):0;
       const generatedLabel=generated>0?generated.toFixed(1):'—';
-      compactFps.textContent=s.video_ready?'可回放':s.active?(s.paused?'已暂停':'生成 '+generatedLabel)+' · 显示 '+shown.toFixed(1)+' FPS':'实时预览';
+      compactFps.textContent=s.video_ready?'Replay available':s.active?(s.paused?'Paused':'Generation '+generatedLabel)+' · Display '+shown.toFixed(1)+' FPS':'Live preview';
       compactFps.hidden=!!s.video_ready;
     }
     setInterval(update,500);update();

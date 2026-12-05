@@ -62,7 +62,7 @@ def run(args):
             triton=importlib.metadata.version("triton"), cuda=torch.version.cuda,
             compute_capability=str(torch.cuda.get_device_capability(device))),
         inference=dict(sp_size=8, dtype="bfloat16", latent_height=48, latent_width=84,
-            denoise_steps=4, attention_backend="memory-fa2-cudnn", emulate_precision_casts=False,
+            denoise_steps=4, attention_backend="memory-fa2-cudnn-long-fa4", emulate_precision_casts=False,
             prompt_min=1000, prompt_max=2048, camera_policy="local-memory-window",
             request_gc=config.get("request_gc", "freeze")))
     compiler_cache = CompilerCache(Path(config["cache_directory"]), key=key, rank=rank)
@@ -80,7 +80,7 @@ def run(args):
     state = State(scenes, deployment, config) if rank == 0 else None
     output = root / "output"
     output.mkdir(exist_ok=True)
-    servers = serve(state, output) if rank == 0 and args.command == "serve" else []
+    servers = serve(state, output, compiler_root=root) if rank == 0 and args.command == "serve" else []
     if rank == 0:
         from deploy.solar_wm.shared.media.pixels import prepare as prepare_pixels
         prepare_pixels(config["cache_directory"])
@@ -272,7 +272,7 @@ def run(args):
                 normal_return = True
                 return
             if rank == 0:
-                servers = serve(state, output)
+                servers = serve(state, output, compiler_root=root)
                 print(json.dumps(dict(event="smoke_models_verified_serving",
                     deployment_id=deployment, run=str(root),
                     port=config["port"], media_port=config["media_port"])), flush=True)

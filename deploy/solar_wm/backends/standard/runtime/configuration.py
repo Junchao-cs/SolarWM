@@ -10,7 +10,9 @@ def load_config(path):
     required = {"model_config", "silence", "scenes", "state_directory", "cache_directory"}
     if not required <= data.keys():
         raise ValueError("missing deployment fields: " + str(sorted(required - data.keys())))
-    for name in required | ({"streamrender_weights", "operator_profile"} & data.keys()):
+    if data.get("operator_profile"):
+        raise ValueError("external operator profiles are no longer supported; configure a fresh deployment")
+    for name in required | ({"streamrender_weights"} & data.keys()):
         value = Path(data[name]).expanduser()
         data[name] = str((path.parent / value).resolve()) if not value.is_absolute() else str(value.resolve())
     for name in ("model_config", "silence", "scenes"):
@@ -23,8 +25,8 @@ def load_config(path):
     data.setdefault("vae_ranks", 8)
     data.setdefault("graph_capacity", 2)
     data.setdefault("acceleration", "tuned")
-    if data["acceleration"] not in ("compile_graph", "tuned"):
-        raise ValueError("acceleration must be compile_graph or tuned")
+    if data["acceleration"] != "tuned":
+        raise ValueError("this Standard deployment requires tuned acceleration")
     if data["vae_backend"] not in ("current", "streamrender"):
         raise ValueError("unknown VAE")
     if data["vae_backend"] == "streamrender" and not data.get("streamrender_weights"):
@@ -39,3 +41,8 @@ def load_config(path):
         raise ValueError("control and media ports must be separate")
     data["configuration_path"] = str(path)
     return data
+
+
+def validate_prompt_length(length):
+    if type(length) is not int or not 1000 <= length <= 1300:
+        raise ValueError(f"Standard requires 1000..1300 actual conditioning tokens; got {length}.")
