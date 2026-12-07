@@ -40,6 +40,7 @@ class Route:
     def __init__(self, engine, fill, compiler, request):
         from solar.backends.minimax_h3 import distributed as d
         self.base, self.inputs = engine.base, engine.inputs
+        self.execution = engine.execution
         self.full = self.capture = fill
         self.compiler = compiler
         self.owner = DirectPrefix(request=request)
@@ -62,6 +63,11 @@ class Route:
         self.failed = False
 
     def __call__(self, **kwargs):
+        from .execution import PHASES
+        with self.execution.step(PHASES[self.order.ordinal % 5], kwargs):
+            return self._forward(kwargs)
+
+    def _forward(self, kwargs):
         if self.failed:
             raise RuntimeError('failed route cannot be reused')
         source = kwargs['sgf_attention']

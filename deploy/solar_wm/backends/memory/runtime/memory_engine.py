@@ -1,8 +1,8 @@
 """Independent native Memory web engine; no legacy DiT acceleration claims.
 
 The released Memory forward and checkpoint loader are used unchanged. VAE and
-media live outside this class. Absolute cameras are retained for retrieval and
-PRoPE; the old recent-window-only camera rebase MUST NOT run on this path.
+media live outside this class. Retrieval always sees world coordinates. The
+accelerated engine scopes camera conditioning separately around each chunk.
 """
 from contextlib import ExitStack
 from pathlib import Path

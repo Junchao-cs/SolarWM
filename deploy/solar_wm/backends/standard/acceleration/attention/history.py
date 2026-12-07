@@ -16,6 +16,7 @@ NATIVE_SHA=expected_digest("sgf_attention")
 ROLLOUT_SOURCE=Path(native_rollout.__file__)
 ROLLOUT_SHA=expected_digest("sgf_rollout")
 BaseCache=native_attention.H3RawKVCache
+_native_sgf_attention=native_attention.sgf_attention
 H3SGFAttention=native_attention.H3SGFAttention
 _slice_rotary=native_attention._slice_rotary
 _cat_rotary=native_attention._cat_rotary
@@ -51,6 +52,13 @@ class PackedHistoryCache(BaseCache):
 
 def candidate_sgf_attention(q,k,v,*,control:H3SGFAttention,layer:int,apply_rotary,attend):
     """Native SGF attention with only history K/V concat replaced by sidecar."""
+    if (getattr(control, "attend", None) is not None
+            or getattr(control, "plan", None) is not None
+            or getattr(control, "prefix_kv", None) is not None):
+        # The native plan owns both capture and suffix calls. Do not feed a
+        # suffix-only query into the full-document packed-history path.
+        return _native_sgf_attention(q, k, v, control=control, layer=layer,
+                                     apply_rotary=apply_rotary, attend=attend)
     layout=control.layout
     condition_rows=int(layout.condition_indices.numel())
     prefix=condition_rows+int(layout.audio_indices.numel())

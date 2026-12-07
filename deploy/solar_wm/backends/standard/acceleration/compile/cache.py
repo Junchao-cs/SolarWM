@@ -1,34 +1,7 @@
 """Rebuild compiler metadata using source-bound cached kernels, without autotuning."""
 
 from contextlib import contextmanager
-from pathlib import Path
-import hashlib
-from ..operators.pins import PinnedRuntime
 
-
-class MetadataRebuildPins(PinnedRuntime):
-    def __enter__(self):
-        from torch._inductor.runtime import triton_heuristics as th
-        native_precompile=th.CachingAutotuner.precompile
-        super().__enter__()
-        parent_precompile=th.CachingAutotuner.precompile
-        def precompile(autotuner,*args,**kwargs):
-            if autotuner.compile_results:
-                return parent_precompile(autotuner,*args,**kwargs)
-            if kwargs.get('warm_cache_only'):
-                raise RuntimeError('metadata rebuild must remain in the owning process')
-            name=Path(autotuner.filename).name
-            bound=self.seed/f'inductor-rank{self.rank}'/name[1:3]/name
-            actual=Path(autotuner.filename)
-            if not bound.is_file() or hashlib.sha256(bound.read_bytes()).digest()!=hashlib.sha256(actual.read_bytes()).digest():
-                raise RuntimeError('metadata rebuild generated an unbound kernel source: '+name)
-            # Actual binary cache hits only: inherited make_backend refuses
-            # add_stages on a Triton cache miss. No autotuning is permitted.
-            result=native_precompile(autotuner,*args,**kwargs)
-            self.register(autotuner,kwargs.get('reload_kernel'))
-            return result
-        self._patch(th.CachingAutotuner,'precompile',precompile)
-        return self
 
 class MetadataRebuildBudget:
     def __init__(self,maximum):self.maximum=maximum;self.calls=0

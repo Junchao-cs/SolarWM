@@ -1,16 +1,19 @@
 # SolarWM-H3 Realtime Interaction
 
+| Backend (8 GPUs, StreamRender VAE) | Live generation FPS |
+| --- | ---: |
+| Standard (without Memory) | ~34 |
+| Memory | ~29.8 |
+
 Interactive video generation with the original VAE or **StreamRender (Faster)**.
-Steps 1–6 start standard H3. **For the new Memory-enabled version, reuse the same setup and follow step 7.**
+For Standard, follow steps 1–6. For Memory, follow steps 1–4, then step 7.
 
 ## 1. What you need before starting
 
 Run this guide **on your GPU server**, in Bash, from the root of your cloned
 SolarWM repository (the directory containing `pyproject.toml`).
 
-- **Server:** Linux with eight NVIDIA Blackwell GPUs. The current fused kernels
-  use Blackwell-specific features; this guide is not a verified setup for other
-  GPU architectures.
+- **Server:** Linux with eight NVIDIA Blackwell GPUs.
 - **System software:** Python 3.12 with `venv`, Git, a C/C++ compiler, CUDA Toolkit
   13.0 (`nvcc`), a compatible NVIDIA driver, and FFmpeg with `libx264`.
 - **Model access:** a Hugging Face account with access to the
@@ -47,8 +50,7 @@ mkdir -p "$SOLARWM_WORKDIR"
 | `web-data/` | Generated configuration, scene features, outputs and compiler caches | `configure` and the runtime in step 5 |
 | `huggingface/` | Your Hugging Face login and download cache | The Hugging Face commands |
 
-Leave `web-data/` **nonexistent for the first setup**: `configure` creates it and
-will not overwrite an existing directory. Keep the same directory for later starts.
+Give `configure` a new directory on first setup. Reuse it for later starts.
 
 ## 3. Install the Python environment (once)
 
@@ -72,8 +74,8 @@ Dependencies for both VAEs are included.
 | File or directory | Required? | Purpose / source |
 |---|---|---|
 | `SolarWM-h3-33B-base/` | Yes | Base model, image/text encoders and original VAE, from [SolarWM-H3](https://huggingface.co/junchaoh-cs/SolarWM-H3-33B). Download the whole folder. |
-| `SolarWM-h3-33B-sgf-stage2-158f-fix/` | Yes | Camera-controlled inference checkpoint from the same repository. Use this `-fix` folder, not the older stage-2 folder. |
-| `h3_silence_153_158_170.safetensors` | Yes | Fixed silence conditioning used by H3, from that repository's `support/` folder. Still required for this video-only demo. |
+| `SolarWM-h3-33B-sgf-stage2-158f-fix/` | Yes | Camera-controlled inference checkpoint from the same repository. |
+| `h3_silence_153_158_170.safetensors` | Yes | H3 silence conditioning, from the repository's `support/` folder. |
 | `causal_vit24_step6000.safetensors` | Optional | Additional decoder weights from [StreamRender-H3](https://huggingface.co/Efficient-Large-Model/StreamRender-H3). Needed only for the **StreamRender (Faster)** option. |
 
 Log in to Hugging Face:
@@ -117,20 +119,19 @@ models/
 
 The `support/` and optional `causal_decoder/` download folders remain alongside
 these entries. Keep the base-model directory intact, including its `text_encoder`,
-`tokenizer`, `processor` and `vae` subfolders. No Stage0.5/Stage1 checkpoints or
-training dataset are needed.
+`tokenizer`, `processor` and `vae` subfolders.
 
 With the optional decoder file present, `configure` enables both VAEs and selects
 StreamRender by default; without it, the original VAE is used.
 
 ## 5. Create the configuration and start
 
-Run these commands in order. `configure` reads the image/prompt pairs directly from
+`configure` reads the image/prompt pairs from
 `examples/solar_wm/`; `serve` starts the eight-GPU web service. The webpage extracts and caches
 each scene's features automatically on first use.
 
-The default launch enables compilation, accelerated attention, operator
-optimizations and CUDA Graphs.
+Both Standard and Memory use FlashAttention-4 (FA4) for steady-state long-video
+attention by default, alongside compilation, operator optimizations and CUDA Graphs.
 
 ```bash
 # Once: create web-data/ and its configuration files.
@@ -142,15 +143,9 @@ bash "deploy/solar_wm/launch.sh" serve \
   --config "$SOLARWM_DATA/deployment.json" --scene snow
 ```
 
-`snow` is the default. The two included scenes appear immediately.
-Click any scene, or open **Your image + prompt** to upload your own.
-**Start** is enabled when the scene is ready. You can cancel preparation.
-Features and uploaded images stay in `web-data/runtime/` and
-are reused on later selections and restarts. Do not run a separate encoder on the
-same GPUs while the service is running.
-
-**First startup:** compilation and warmup can take tens of minutes or longer.
-Leave the service running and wait until the webpage enables **Start**.
+`snow` is the default scene. The first startup compiles and warms up the model;
+the webpage enables **Start** when the scene is ready. Scene preparation uses
+the service's GPUs. Uploaded images and scene features are stored in `web-data/runtime/`.
 
 To try more compiler workers, set this before running `serve`:
 
@@ -158,15 +153,12 @@ To try more compiler workers, set this before running `serve`:
 export TORCHINDUCTOR_COMPILE_THREADS=4
 ```
 
-The default is `1` per GPU process. With eight processes, `4` allows up to 32
-compiler workers, so choose a value that fits your server's CPU and RAM.
-Some preparation steps remain serial; more workers do not guarantee a faster start.
+Standard defaults to one compiler worker per GPU process. Setting this to `4`
+allows up to 32 compiler workers across eight GPUs.
 
 **Later starts:** from the repository root, set the environment variables from
 step 2 and run `serve` with the same data directory to reuse prepared scenes and caches.
-New scenes may need feature extraction and warmup before **Start** becomes available.
-Disk caches are retained, but a restarted process still loads the models and
-prepares its in-memory CUDA Graphs.
+Each new process loads the models and captures its CUDA Graphs.
 
 ## 6. Open and use
 
@@ -186,14 +178,13 @@ video reconnection are enabled by default.
 For your own scene, choose a PNG, JPEG or WebP image (up to 8 MiB / 16 megapixels)
 and enter a prompt, then click **Prepare scene**. **Use selected image** lets you
 try another prompt with an existing image. Inputs are converted to the model's
-1344×768 resolution; prompts are not padded. The current accelerated runtime
-accepts 1000–1300 joint image/text tokens, not characters. An unsupported input
-shows a scene error; edit the prompt and try again without restarting the model.
+1344×768 resolution. To stay within the dynamic compilation range shared by both
+backends, the web app accepts uploads whose image and prompt together encode to
+1,000–1,300 tokens.
 
 ## 7. Optional: start with Memory
 
-Memory uses the same environment, base weights, webpage and VAE implementations
-from steps 1–4; no additional installation is needed. Add the released
+Memory uses the same environment, base weights, webpage and VAEs. Download the
 [Memory LoRA checkpoint](../../docs/solar_wm/backends/minimax-h3.md#enable-memory):
 
 ```bash
@@ -226,5 +217,7 @@ ssh -N -L 8944:127.0.0.1:8944 -L 8945:127.0.0.1:8945 user@server
 
 The Memory-enabled version adds memory context, so its generation speed is lower
 than standard H3.
+
+The first startup with an empty compiler cache can take several hours. Later starts reuse the cache.
 
 Questions and feedback are welcome—feel free to open an issue or start a discussion.

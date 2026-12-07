@@ -11,7 +11,15 @@ import threading
 import time
 import uuid
 
-from .runtime.configuration import file_sha256, load_config, load_scenes
+from .runtime.configuration import file_sha256, load_config, load_scenes, validate_prompt_length
+
+
+def validate_prepared_scene(row):
+    """Reject unsupported fast layouts in the shared preparation response."""
+    from safetensors import safe_open
+    with safe_open(row["path"], framework="numpy") as condition:
+        length = condition.get_slice("prompt_embeds").get_shape()[-2]
+    validate_prompt_length(length)
 
 
 def run(args):
@@ -31,6 +39,8 @@ def run(args):
         raise RuntimeError("one-node SP8 torchrun required")
     scenes = load_scenes(config["scenes"])
     torch.cuda.set_device(local)
+    from .runtime.acceleration import configure_worker
+    configure_worker()
     device = torch.device("cuda", local)
     torch.set_num_threads(2)
     # Preserve the proven entry's inherited backend precision settings.
@@ -67,7 +77,7 @@ def run(args):
             triton=importlib.metadata.version("triton"), cuda=torch.version.cuda,
             compute_capability=str(torch.cuda.get_device_capability(device))),
         inference=dict(sp_size=8, dtype="bfloat16", latent_height=48, latent_width=84,
-            denoise_steps=4, attention_backend="video_sdpa", emulate_precision_casts=False,
+            denoise_steps=4, attention_backend="video_sdpa_steady_fa4", emulate_precision_casts=False,
             prompt_min=1000, prompt_max=1300))
     compiler_cache = CompilerCache(Path(config["cache_directory"]), key=key, rank=rank)
     if config.get("dit_cache_seed"):
@@ -126,6 +136,7 @@ def run(args):
                     row = prepare_isolated(config, row,
                         lambda: stopping.is_set() or state.snapshot()["stop_requested"],
                         state.prepare_progress)
+                    validate_prepared_scene(row)
                     packet[0] = dict(scene=row)
                 except PreparationCancelled:
                     packet[0] = dict(cancelled=True)
