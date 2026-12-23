@@ -134,7 +134,10 @@ solar --help
 
 ### SolarWM-Lite-Data
 
-Video clips and preencoded H3 latents for SolarWM-Lite.
+SolarWM-Lite-Data pairs **high-quality video clips** with **synchronized stereo audio**
+for training camera-controlled world models. The release includes preencoded H3
+latents for joint audio-video training, along with dedicated training data,
+recipes, and split indexes for **Event** and **Memory**.
 
 - **[Event Data](https://huggingface.co/datasets/junchaoh-cs/SolarWM-Lite-Data/tree/main/recipes-h3/solarwm-audio-event-v1)** — Timed annotations for controlling what happens in a scene and when.
 - **[Memory Data](https://huggingface.co/datasets/junchaoh-cs/SolarWM-Lite-Data/tree/main/recipes-h3/solarwm-audio-memory-v1)** — Earlier views help preserve scene details on revisits.
