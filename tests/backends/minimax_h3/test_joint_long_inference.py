@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import yaml
 
 from solar.backends import load_backend
 from solar.backends.minimax_h3 import source_length_cache as cache
@@ -37,14 +38,18 @@ VIDEO_FIXED_CFG = ROOT / "configs/solar_wm/minimax_h3/infer-stage2-158f-sp4.yaml
 WAN_INFER_CFG = ROOT / "configs/solar_wm/wan22_ti2v_5b/infer_stage2_sgf_81f.yaml"
 
 
-def test_all_audio_configs_resolve_and_have_clean_placeholder_paths():
+def test_all_audio_configs_resolve_and_have_clean_placeholder_paths(tmp_path: Path) -> None:
     configs = sorted(AUDIO_CFG_DIR.glob("*.yaml"))
     assert len(configs) >= 7
     for path in configs:
         text = path.read_text(encoding="utf-8")
         for forbidden in ("/scratch", "/private", "gs://", "s3://"):
             assert forbidden not in text, path
-        assert main(["config", "resolve", "--config", str(path), "--output", "/dev/null"]) == 0
+        output = tmp_path / path.with_suffix(".json").name
+        assert main(["config", "resolve", "--config", str(path), "--output", str(output)]) == 0
+        payload = json.loads(output.read_text(encoding="utf-8"))
+        assert Path(payload["source"]) == path
+        assert payload["config"]["name"] == yaml.safe_load(text)["name"]
 
 
 def test_long_joint_sgf_layout_matches_10chunk_oracle_and_scales_to_60s(monkeypatch):

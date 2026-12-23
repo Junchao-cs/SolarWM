@@ -152,6 +152,11 @@ def _write_json(value: Any, output: Path | None = None) -> None:
     if output is None:
         sys.stdout.write(payload)
         return
+    # Atomic replacement would overwrite the device itself, even for the null sink.
+    if output == Path(os.devnull):
+        return
+    if output.exists() and not output.is_file():
+        raise ValueError(f"JSON output must be a regular file: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary: str | None = None
     try:

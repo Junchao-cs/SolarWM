@@ -153,6 +153,26 @@ def test_data_materialize_wan153f_command(tmp_path: Path, capsys) -> None:
     assert len(read_index(output)) == 2
 
 
+def test_config_resolve_does_not_replace_null_device(tmp_path: Path, monkeypatch, capsys) -> None:
+    sink = tmp_path / "null"
+    sink.write_bytes(b"untouched")
+    monkeypatch.setattr(os, "devnull", str(sink))
+
+    args = ["config", "resolve", "--config", str(_WAN_TRAIN_CONFIG), "--output", str(sink)]
+    assert main(args) == 0
+    assert capsys.readouterr().out == ""
+    assert sink.read_bytes() == b"untouched"
+
+
+def test_config_resolve_rejects_nonregular_output(tmp_path: Path, capsys) -> None:
+    output = tmp_path / "pipe"
+    os.mkfifo(output)
+    args = ["config", "resolve", "--config", str(_WAN_TRAIN_CONFIG), "--output", str(output)]
+    assert main(args) == 2
+    assert "JSON output must be a regular file" in capsys.readouterr().err
+    assert output.is_fifo()
+
+
 def test_config_resolve_rejects_inline_secret_before_writing(tmp_path: Path, capsys) -> None:
     output = tmp_path / "resolved" / "config.json"
     secret = "do-not-persist-this-value"
