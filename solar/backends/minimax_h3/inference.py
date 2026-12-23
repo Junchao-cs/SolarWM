@@ -21,6 +21,11 @@ def camera_fingerprint(batch: H3ArtifactBatch) -> str:
     if batch.rollout_camera_viewmats is not None:
         digest.update(batch.rollout_camera_viewmats.detach().cpu().numpy().tobytes())
         digest.update(batch.rollout_camera_K.detach().cpu().numpy().tobytes())
+    memory = getattr(batch, "memory", None)
+    if memory is not None:
+        digest.update(memory.views.detach().cpu().numpy().tobytes())
+        digest.update(memory.intrinsics.detach().cpu().numpy().tobytes())
+        digest.update(memory.identity.encode())
     return digest.hexdigest()
 
 
@@ -36,21 +41,35 @@ def decode_h3_latents(video_vae: Any, latents: Any, *, device: Any) -> Any:
 
     import torch
 
-    mean = torch.tensor(video_vae.config.latents_mean, device=device).view(1, -1, 1, 1, 1)
-    std = torch.tensor(video_vae.config.latents_std, device=device).view(1, -1, 1, 1, 1)
-    decoder_input = latents.to(device=device, dtype=torch.float32) * std + mean
-    with (
-        torch.no_grad(),
-        torch.autocast(
-            device_type=device.type,
-            dtype=torch.float16,
-            enabled=device.type == "cuda",
-        ),
-    ):
-        decoded = video_vae.decode(decoder_input, return_dict=False)[0]
-    pixel_mean = torch.tensor((0.485, 0.456, 0.406), device=device).view(1, -1, 1, 1, 1)
-    pixel_std = torch.tensor((0.229, 0.224, 0.225), device=device).view(1, -1, 1, 1, 1)
-    decoded = (decoded.float() * pixel_std + pixel_mean).clamp(0, 1)
+    if int(latents.shape[-3]) > 47 and hasattr(video_vae, "_decode_clip"):
+        from .stream_decode import decoded_chunks
+
+        if hasattr(video_vae, "set_attention_backend"):
+            video_vae.set_attention_backend("native")
+        pixel_mean = torch.tensor((0.485, 0.456, 0.406), dtype=torch.float32).view(1, -1, 1, 1, 1)
+        pixel_std = torch.tensor((0.229, 0.224, 0.225), dtype=torch.float32).view(1, -1, 1, 1, 1)
+        parts = [
+            (chunk.float() * pixel_std + pixel_mean).clamp(0, 1)
+            for chunk in decoded_chunks(video_vae, latents, device=device)
+        ]
+        decoded = torch.cat(parts, dim=2)
+    else:
+        dev_type = device.type if hasattr(device, "type") else str(device).split(":")[0]
+        mean = torch.tensor(video_vae.config.latents_mean, device=device).view(1, -1, 1, 1, 1)
+        std = torch.tensor(video_vae.config.latents_std, device=device).view(1, -1, 1, 1, 1)
+        decoder_input = latents.to(device=device, dtype=torch.float32) * std + mean
+        with (
+            torch.no_grad(),
+            torch.autocast(
+                device_type=dev_type,
+                dtype=torch.float16,
+                enabled=dev_type == "cuda",
+            ),
+        ):
+            decoded = video_vae.decode(decoder_input, return_dict=False)[0]
+        pixel_mean = torch.tensor((0.485, 0.456, 0.406), device=device).view(1, -1, 1, 1, 1)
+        pixel_std = torch.tensor((0.229, 0.224, 0.225), device=device).view(1, -1, 1, 1, 1)
+        decoded = (decoded.float() * pixel_std + pixel_mean).clamp(0, 1)
     expected = (
         1,
         3,
@@ -138,19 +157,30 @@ def package_generated(
     num_inference_steps: int,
     reference_latents: Any | None = None,
     sample_solver: str = "shifted-euler-data-ward",
+    preencode_version: str = "h3.158f.v1",
+    audio_vae: Any = None,
 ) -> GeneratedSample:
     """Decode/package already-generated latents on the single artifact writer."""
 
     import torch
     from safetensors.torch import save
 
+    from solar.backends.minimax_h3.audio import H3JointLatents
+    from solar.errors import BackendContractError
+
+    audio_rows = None
+    if isinstance(latents, H3JointLatents):
+        audio_rows, latents = latents.audio_rows, latents.video
+        if audio_vae is None:
+            raise BackendContractError("joint audio output requires AudioVAE")
     decoded = decode_h3_latents(video_vae, latents, device=device)
     ground_truth = None
     if reference_latents is not None:
         reference = reference_latents
         if reference.ndim == 4:
             reference = reference.unsqueeze(0)
-        ground_truth = decode_h3_latents(video_vae, reference, device=device)
+        if int(reference.shape[-3]) == int(latents.shape[-3]):
+            ground_truth = decode_h3_latents(video_vae, reference, device=device)
     metrics = _finite_generation_metrics(
         latents=latents,
         decoded=decoded,
@@ -170,14 +200,44 @@ def package_generated(
             layout="bcthw",
             value_range="zero_one",
         )
+    audio_provenance = {}
+    if audio_rows is not None:
+        from solar.backends.minimax_h3.audio import AUDIO_RATE, decode_audio
+        from solar.inference.audio import encode_wav, mux_audio
+
+        waveform = decode_audio(
+            audio_vae=audio_vae,
+            rows=audio_rows,
+            device=device,
+            pixel_frames=decoded_pixel_frames(int(latents.shape[-3])),
+        )
+        wav = encode_wav(waveform=waveform, sample_rate=AUDIO_RATE)
+        artifacts["generated.wav"] = wav
+        artifacts["generated-audio.safetensors"] = save(
+            {"audio_rows": audio_rows.detach().float().cpu()}
+        )
+        for name in ("generated.mp4", "compare.mp4"):
+            if name in artifacts:
+                artifacts[name] = mux_audio(video=artifacts[name], wav=wav)
+        metrics.update(
+            audio_rms=float(waveform.square().mean().sqrt()),
+            audio_peak=float(waveform.abs().max()),
+            audio_seconds=waveform.shape[-1] / AUDIO_RATE,
+        )
+        audio_provenance = {
+            "audio_mode": "joint",
+            "audio_sample_rate": AUDIO_RATE,
+            "audio_samples": waveform.shape[-1],
+        }
     return GeneratedSample(
         artifacts=artifacts,
         shape=tuple(int(value) for value in decoded.shape),
         dtype="float32",
         metrics=metrics,
         provenance={
+            **audio_provenance,
             "weights_id": weights_id,
-            "preencode_version": "h3.158f.v1",
+            "preencode_version": preencode_version,
             "sampler": sample_solver,
             "solver": sample_solver,
             "num_inference_steps": int(num_inference_steps),

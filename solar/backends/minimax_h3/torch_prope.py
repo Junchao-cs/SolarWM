@@ -14,8 +14,11 @@ from .camera import (
     H3_ATTENTION_HEAD_DIM,
     H3_CAMERA_PROPE_DIM_END,
     H3_CAMERA_PROPE_DIM_START,
+    H3_CAMERA_TRANSLATION_TRANSFORM,
     WAN_FIXED_FX,
     WAN_FIXED_FY,
+    camera_translation_linear_divisor,
+    normalize_camera_translation_transform,
 )
 
 
@@ -37,6 +40,30 @@ def logd4_relative_viewmats(viewmats: Any) -> Any:
     )
     output = viewmats.clone()
     output[..., :3, 3] = (translation * scale).to(viewmats.dtype)
+    return output
+
+
+def apply_camera_translation_transform(
+    viewmats: Any,
+    translation_transform: str = H3_CAMERA_TRANSLATION_TRANSFORM,
+) -> Any:
+    import torch
+
+    selected = normalize_camera_translation_transform(translation_transform)
+    if selected == "logd4":
+        return logd4_relative_viewmats(viewmats)
+    if not isinstance(viewmats, torch.Tensor):
+        raise TypeError("viewmats must be a torch.Tensor")
+    if tuple(viewmats.shape[-2:]) != (4, 4) or not viewmats.is_floating_point():
+        raise ValueError("viewmats must be floating tensors ending in [4,4]")
+    divisor = camera_translation_linear_divisor(selected)
+    if divisor is None or divisor == 1.0:
+        return viewmats
+    compute_dtype = torch.float64 if viewmats.dtype == torch.float64 else torch.float32
+    output = viewmats.clone()
+    output[..., :3, 3] = (viewmats[..., :3, 3].to(compute_dtype) / float(divisor)).to(
+        viewmats.dtype
+    )
     return output
 
 
@@ -100,9 +127,10 @@ def prope_qkv(
     *,
     viewmats: Any,
     Ks: Any,
+    camera_translation_transform: str = H3_CAMERA_TRANSLATION_TRANSFORM,
     **_unused: object,
 ) -> tuple[Any, Any, Any, Callable[[Any], Any]]:
-    """Apply logd4 camera PRoPE only to H3 head dimensions ``[96:128)``."""
+    """Apply camera PRoPE (``linear`` or ``logd4``) only to H3 head dimensions ``[96:128)``."""
 
     if q.ndim != 4 or q.shape != k.shape or q.shape != v.shape:
         raise ValueError("q/k/v must be equal [B,H,S,D] tensors")
@@ -113,22 +141,46 @@ def prope_qkv(
         raise ValueError("viewmats must be token-aligned [B,S,4,4]")
     if tuple(Ks.shape) != (batch, sequence, 3, 3):
         raise ValueError("K must be token-aligned [B,S,3,3]")
-    return prope_apply(q, k, v, prope_matrices(viewmats, Ks))
+    return prope_apply(
+        q,
+        k,
+        v,
+        prope_matrices(
+            viewmats,
+            Ks,
+            translation_transform=camera_translation_transform,
+            output_dtype=q.dtype,
+        ),
+    )
 
 
-def prope_matrices(viewmats: Any, Ks: Any) -> tuple[Any, Any, Any]:
-    """The (query, key/value, output) PRoPE matrices of ``prope_qkv`` (no q/k/v involved)."""
+def prope_matrices(
+    viewmats: Any,
+    Ks: Any,
+    *,
+    translation_transform: str = H3_CAMERA_TRANSLATION_TRANSFORM,
+    output_dtype: Any = None,
+) -> tuple[Any, Any, Any]:
+    """The (query, key/value, output) PRoPE matrices computed in FP32/FP64.
+
+    Computing SE(3) inversion and K^{-1} multiplication in FP32 avoids BF16
+    quantization drift on raw first-frame-relative (``linear``) translations.
+    """
 
     import torch
 
-    views = logd4_relative_viewmats(viewmats)
-    fixed = _fixed_focal_K(Ks)
+    target_dtype = viewmats.dtype if output_dtype is None else output_dtype
+    compute_dtype = torch.float64 if viewmats.dtype == torch.float64 else torch.float32
+    views = apply_camera_translation_transform(
+        viewmats.to(compute_dtype), translation_transform
+    )
+    fixed = _fixed_focal_K(Ks.to(compute_dtype))
     projection = torch.einsum("...ij,...jk->...ik", _lift_K(fixed), views)
-    query_matrix = projection.transpose(-1, -2).to(views.dtype)
+    query_matrix = projection.transpose(-1, -2).to(target_dtype)
     kv_matrix = torch.einsum(
         "...ij,...jk->...ik", _invert_se3(views), _lift_K(_invert_K(fixed))
-    ).to(views.dtype)
-    return query_matrix, kv_matrix, projection.to(views.dtype)
+    ).to(target_dtype)
+    return query_matrix, kv_matrix, projection.to(target_dtype)
 
 
 def prope_fused_enabled() -> bool:
@@ -181,7 +233,12 @@ def prope_apply(
     )
 
 
-__all__ = ["logd4_relative_viewmats", "prope_qkv"]
+__all__ = [
+    "apply_camera_translation_transform",
+    "logd4_relative_viewmats",
+    "prope_matrices",
+    "prope_qkv",
+]
 
 
 def _prepare_suffix_transforms(
@@ -215,7 +272,17 @@ def _prepare_suffix_transforms(
     )
 
 
-def prope_qkv_separate(q, k, v, *, query_viewmats, query_K, key_viewmats, key_K):
+def prope_qkv_separate(
+    q,
+    k,
+    v,
+    *,
+    query_viewmats,
+    query_K,
+    key_viewmats,
+    key_K,
+    camera_translation_transform: str = H3_CAMERA_TRANSLATION_TRANSFORM,
+):
     """H3's existing head-sliced PRoPE with different query and cached KV rows."""
     import torch
 
@@ -223,11 +290,19 @@ def prope_qkv_separate(q, k, v, *, query_viewmats, query_K, key_viewmats, key_K)
         raise ValueError("H3 cached PRoPE requires BHSD queries and equal BHSD keys/values")
     if q.shape[:2] != k.shape[:2] or q.shape[-1] != 128 or k.shape[-1] != 128:
         raise ValueError("H3 cached PRoPE requires matching batch/heads and head_dim=128")
+    q_compute = torch.float64 if query_viewmats.dtype == torch.float64 else torch.float32
+    k_compute = torch.float64 if key_viewmats.dtype == torch.float64 else torch.float32
     apply_q, _, apply_output = _prepare_suffix_transforms(
-        viewmats=logd4_relative_viewmats(query_viewmats.to(q.dtype)), Ks=query_K.to(q.dtype)
+        viewmats=apply_camera_translation_transform(
+            query_viewmats.to(q_compute), camera_translation_transform
+        ),
+        Ks=query_K.to(q_compute),
     )
     _, apply_kv, _ = _prepare_suffix_transforms(
-        viewmats=logd4_relative_viewmats(key_viewmats.to(k.dtype)), Ks=key_K.to(k.dtype)
+        viewmats=apply_camera_translation_transform(
+            key_viewmats.to(k_compute), camera_translation_transform
+        ),
+        Ks=key_K.to(k_compute),
     )
 
     def suffix(features, transform):

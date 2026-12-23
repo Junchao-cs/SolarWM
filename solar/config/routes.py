@@ -52,7 +52,9 @@ _SUPPORTED = frozenset(
         # Independent backbones; config label FM maps to their native flow.
         Route("ltx25_video", "stage0p5", "bidirectional", "native_rectified_flow"),
         Route("minimax_h3", "stage0p5", "bidirectional", "flow_matching"),
+        Route("minimax_h3", "stage1", "teacher_forcing", "flow_matching"),
         Route("minimax_h3", "stage1", "teacher_forcing", "anyflow_forward_map", "v1_5"),
+        Route("minimax_h3", "stage1p5", "resampling_forcing", "flow_matching"),
         Route("minimax_h3", "stage2", "self_gradient_forcing", "flow_matching"),
     }
 )
@@ -112,13 +114,19 @@ def validate_route(config: Mapping[str, Any]) -> Route:
     elif route.family == "ltx25_video" and frames != 153:
         raise ConfigurationError("LTX-2.5 Stage0.5 requires 153 frames")
     elif route.family == "minimax_h3" and frames != 158:
-        raise ConfigurationError("MiniMax-H3 Stage0.5 requires 158 frames")
+        raise ConfigurationError("MiniMax-H3 requires 158 frames")
 
-    transform = str(model_value(config, "camera_translation_transform", "linear")).lower()
-    if transform not in {"linear", "logd4"}:
+    transform = str(model_value(config, "camera_translation_transform", "linear")).strip().lower()
+    if route.family == "minimax_h3":
+        from solar.backends.minimax_h3.camera import is_valid_h3_camera_translation_transform
+
+        if not is_valid_h3_camera_translation_transform(transform):
+            raise ConfigurationError(
+                "camera_translation_transform must be 'logd4', 'linear', or 'linear_d<C>', "
+                f"got {transform!r}"
+            )
+    elif transform not in {"linear", "logd4"}:
         raise ConfigurationError("camera_translation_transform must be linear or logd4")
-    if route.family == "minimax_h3" and transform != "logd4":
-        raise ConfigurationError("MiniMax-H3 requires logd4")
     return route
 
 

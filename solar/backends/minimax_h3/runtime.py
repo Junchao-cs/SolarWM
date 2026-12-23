@@ -67,8 +67,19 @@ from .artifacts import (
     h3_silence_profile,
     load_silence_latents,
 )
+from .assistant import assistant_profile, attach_training_assistant, verify_assistant_assets
+from .audio import (
+    CAMERA_AUDIO_VERSION,
+    audio_checkpoint_config,
+    audio_enabled,
+    inference_audio_enabled,
+    verify_audio_assets,
+)
 from .distributed import get_sp_group, get_sp_rank, get_sp_size, sync_lora_gradients
+from .event_config import event_checkpoint_config, event_enabled
+from .frozen_adapter import frozen_adapter_profile, merge_frozen_adapter
 from .inference import camera_fingerprint, package_generated
+from .memory_config import memory_checkpoint_config, memory_enabled
 from .optional import load_conditioners, load_transformer, require_h3_runtime
 from .stage0p5 import H3Stage0p5Core
 
@@ -86,6 +97,10 @@ def _base_model_profile(model_cfg: Mapping[str, Any]) -> dict[str, Any]:
     revision = str(model_cfg.get("revision") or "").strip()
     if revision:
         profile["revision"] = revision
+    if (assistant := assistant_profile(model=model_cfg)) is not None:
+        profile["training_assistant"] = assistant
+    if (frozen := frozen_adapter_profile(model_cfg)) is not None:
+        profile["frozen_adapter"] = frozen
     return profile
 
 
@@ -146,7 +161,12 @@ def _reader(
         from .validation_inputs import H3PreparedValidationStream
 
         return H3PreparedValidationStream(config, topology)
-    if fixed_validation and config["train"]["stage"] in {"stage1", "stage2"}:
+    if (
+        fixed_validation
+        and config["train"]["stage"] in {"stage1", "stage1p5", "stage2"}
+        and not audio_enabled(config)
+        and not event_enabled(config)
+    ):
         from .validation_stream import H3IndexedValidationStream
 
         return H3IndexedValidationStream(config, topology, frozen_ids=fixed_validation_sample_ids)
@@ -169,13 +189,44 @@ def _reader(
             fixed_validation_selection_seed=int(validation["selection_seed"]),
             fixed_validation_noise_seed=int(validation["noise_seed"]),
         )
-    return H3PreencodedStream(
+    from .long_stage2 import H3LongStage2Stream, long_stage2_enabled
+
+    if long_stage2_enabled(config):
+        return H3LongStage2Stream(
+            config=config,
+            index_field=index_field,
+            **common,
+            encoder_contract_path=str(data["encoder_contract_path"]),
+            fixed_validation=fixed_validation,
+            fixed_validation_sample_count=fixed_validation_sample_count,
+            fixed_validation_sample_ids=fixed_validation_sample_ids,
+            camera_audit_latents=47,
+            **({"audio_enabled": True} if audio_enabled(config) else {}),
+            **({"event_enabled": True} if event_enabled(config) else {}),
+        )
+    stream_class = H3PreencodedStream
+    extra_stream: dict[str, Any] = {}
+    if memory_enabled(config):
+        from .memory_sampling import H3MemoryStream
+
+        stream_class = H3MemoryStream
+        if fixed_validation and bool(
+            config.get("validation", {}).get("allow_nonmemory_fill", False)
+        ):
+            extra_stream["allow_nonmemory_fill"] = True
+    guard_section = config["validation"] if fixed_validation else data
+    return stream_class(
         **common,
         encoder_contract_path=str(data["encoder_contract_path"]),
         fixed_validation=fixed_validation,
         fixed_validation_sample_count=fixed_validation_sample_count,
         fixed_validation_sample_ids=fixed_validation_sample_ids,
         camera_audit_latents=47 if fixed_validation else int(data["train_target_latents"]),
+        max_relative_translation=float(guard_section.get("max_relative_translation", 20.0)),
+        max_camera_absolute_value=float(guard_section.get("max_camera_absolute_value", 20.0)),
+        **({"audio_enabled": True} if audio_enabled(config) else {}),
+        **({"event_enabled": True} if event_enabled(config) else {}),
+        **extra_stream,
     )
 
 
@@ -252,28 +303,100 @@ def _checkpoint_contract(
     stage = str(train.get("stage", "stage0p5"))
     stage_extras = {}
     if stage != "stage0p5":
+        window_chunks = (
+            int(config["model"].get("max_prior_clean_chunks", 5)) + 1
+            if stage in {"stage1", "stage1p5"}
+            and config is not None
+            and isinstance(config.get("model"), Mapping)
+            else 6
+        )
         stage_extras = {
             "chunk_latents": 5,
-            "window_chunks": 6,
-            "target_latents": 45 if stage == "stage1" else 47,
+            "window_chunks": window_chunks,
+            "target_latents": 45 if stage in {"stage1", "stage1p5"} else 47,
             "rollout_latents": 50,
             "student_rope_mode": "sliding_local" if stage == "stage2" else "native_absolute",
             "training_profile": {
                 key: value
                 for key, value in train.items()
-                if key not in {"max_steps", "global_batch_size"}
+                if key not in {"max_steps", "global_batch_size", "speedup"}
             },
         }
+    if config is not None and audio_enabled(config):
+        stage_extras["audio"] = audio_checkpoint_config(config)
+        if stage == "stage2":
+            critic_assistant = assistant_profile(
+                model=config["model"], key="critic_training_assistant"
+            )
+            if critic_assistant is not None:
+                stage_extras["critic_training_assistant"] = {
+                    **critic_assistant,
+                    "score_query_enabled": True,
+                }
+    if config is not None and event_enabled(config):
+        stage_extras["event"] = event_checkpoint_config(config)
+    if config is not None and memory_enabled(config):
+        stage_extras["memory"] = memory_checkpoint_config(config)
+    if stage == "stage1p5" and config is not None:
+        from .resampling_forcing import parse_resampling_forcing_config
+
+        rf_cfg = parse_resampling_forcing_config(train.get("resampling_forcing"))
+        if rf_cfg is not None:
+            stage_extras["resampling_forcing"] = rf_cfg.as_checkpoint_dict()
+    if stage in {"stage0p5", "stage1", "stage1p5"} and config is not None:
+        inv = train.get("inverse_cfg")
+        if isinstance(inv, Mapping) and inv.get("enabled") is True:
+            raw_mode = inv.get("uncond_mode")
+            uncond_mode = (
+                ("cached_empty" if inv.get("uncond_prompt_path") is not None else "image_only")
+                if raw_mode is None
+                else str(raw_mode).strip().lower()
+            )
+            stage_extras["inverse_cfg"] = {
+                "enabled": True,
+                "uncond_mode": uncond_mode,
+                "scale": float(inv["scale"]),
+                "audio_scale": float(
+                    inv["scale"] if inv.get("audio_scale") is None else inv["audio_scale"]
+                ),
+                "sigma_min": float(0.15 if inv.get("sigma_min") is None else inv["sigma_min"]),
+                "drop_text_prob": float(
+                    0.0 if inv.get("drop_text_prob") is None else inv["drop_text_prob"]
+                ),
+            }
+        data_cfg = config.get("data", {})
+        max_rel = float(data_cfg.get("max_relative_translation", 20.0))
+        max_abs = float(data_cfg.get("max_camera_absolute_value", 20.0))
+        if max_rel != 20.0 or max_abs != 20.0:
+            stage_extras["camera_magnitude_guard"] = {
+                "max_relative_translation": max_rel,
+                "max_camera_absolute_value": max_abs,
+            }
+        if train.get("coupled_av_timesteps") is True:
+            stage_extras["coupled_av_timesteps"] = True
+        v_shift = float(train.get("video_timestep_shift", 12.0))
+        a_shift = float(train.get("audio_timestep_shift", 3.0))
+        if v_shift != 12.0 or a_shift != 3.0:
+            stage_extras["timestep_shifts"] = {"video": v_shift, "audio": a_shift}
+    cam_transform = (
+        str(config["model"].get("camera_translation_transform", "logd4")).strip().lower()
+        if config is not None and isinstance(config.get("model"), Mapping)
+        else "logd4"
+    )
     return CheckpointContract(
         family="minimax_h3",
         stage=stage,
         causal_mode=str(train.get("causal_mode", "bidirectional")),
         objective=str(train.get("objective", "flow_matching")),
-        objective_variant="v1_5" if stage == "stage1" else "data_ward_velocity",
-        camera_translation_transform="logd4",
+        objective_variant="v1_5"
+        if train.get("objective") == "anyflow_forward_map"
+        else "data_ward_velocity",
+        camera_translation_transform=cam_transform,
         parameterization="peft-lora-r384-alpha384",
         sp_size=4 if stage == "stage2" else 2,
-        data_generation="h3.158f.v1",
+        data_generation=CAMERA_AUDIO_VERSION
+        if config is not None and (audio_enabled(config) or event_enabled(config))
+        else "h3.158f.v1",
         extras={
             "encoder_profile": json.loads(json.dumps(dict(encoder_profile), sort_keys=True)),
             "silence_profile": json.loads(json.dumps(dict(silence_profile), sort_keys=True)),
@@ -492,6 +615,9 @@ class H3TrainingRuntime:
     """Heavy implementation of the shared :class:`TrainingRuntime` protocol."""
 
     def __init__(self, config: Mapping[str, Any], *, defer_resume: bool = False) -> None:
+        from .stage2_validation import validate_stage2_validation_spec
+
+        use_sgf_validation = validate_stage2_validation_spec(config, require_path=True)
         torch, _diffusers, _transformers = require_h3_runtime()
         import torch.distributed as dist
 
@@ -505,8 +631,12 @@ class H3TrainingRuntime:
         self.model_cfg = config["model"]
         self.train_cfg = config["train"]
         self.stage = str(self.train_cfg["stage"])
+        from .speedup import activate_speedup_modules
         from .stage_scope import set_stage
 
+        cuda_mod = getattr(torch, "cuda", None)
+        if callable(getattr(cuda_mod, "is_available", None)) and cuda_mod.is_available():
+            activate_speedup_modules(config)
         set_stage(self.stage)
         self.extra_roles: dict[str, Any] = {}
         self.student_step = 0
@@ -527,8 +657,48 @@ class H3TrainingRuntime:
         self.is_main = self.rank == 0
         identity = rng_identity("minimax_h3", int(config["data"].get("seed", 42)), self.topology)
         seed_process(identity.model_init_seed)
+        if audio_enabled(config):
+            from .long_stage2 import long_stage2_enabled, verify_long_audio_assets
+
+            _collective_call(
+                lambda: (
+                    verify_long_audio_assets(config)
+                    if long_stage2_enabled(config)
+                    else verify_audio_assets(config)
+                ),
+                dist=self.dist,
+                topology=self.topology,
+                label="audio corpus/decoder preflight",
+            )
+        if self.model_cfg.get("training_assistant") is not None:
+            _collective_call(
+                lambda: (verify_assistant_assets(config=config), True)[1],
+                dist=self.dist,
+                topology=self.topology,
+                label="training assistant preflight",
+            )
+        if self.stage == "stage2" and self.model_cfg.get("critic_training_assistant") is not None:
+            _collective_call(
+                lambda: (
+                    verify_assistant_assets(config=config, key="critic_training_assistant"),
+                    True,
+                )[1],
+                dist=self.dist,
+                topology=self.topology,
+                label="critic assistant preflight",
+            )
+        self.validation_base = None
+        if use_sgf_validation:
+            from .stage2_validation import verify_stage2_validation_assets
+
+            self.validation_base = _collective_call(
+                lambda: verify_stage2_validation_assets(config),
+                dist=self.dist,
+                topology=self.topology,
+                label="Stage2 validation preflight",
+            )
         modules = load_transformer(self.model_cfg, device=self.device)
-        if self.stage == "stage1":
+        if self.stage == "stage1" and self.train_cfg["objective"] == "anyflow_forward_map":
             modules.transformer.enable_anyflow(float(self.train_cfg["anyflow_gate"]))
             modules.fp32_fsdp_units = (
                 *modules.fp32_fsdp_units,
@@ -537,12 +707,29 @@ class H3TrainingRuntime:
             )
         modules.transformer.train().requires_grad_(False)
         self._before_adapter(modules.transformer)
+        if self.model_cfg.get("frozen_adapter") is not None:
+            _collective_call(
+                lambda: (merge_frozen_adapter(model=modules.transformer, config=config), True)[1],
+                dist=self.dist,
+                topology=self.topology,
+                label="frozen Stage1 adapter merge",
+            )
+        if event_enabled(config):
+            modules.transformer.event_enabled = True
         base_model = _base_model_load_receipt(self.model_cfg, modules.transformer)
         wrapped, self.lora = inject_h3_lora(
             modules.transformer,
             self.model_cfg["adapter"],
             base_identity=base_model,
         )
+        self.training_assistant = None
+        if self.model_cfg.get("training_assistant") is not None:
+            self.training_assistant = _collective_call(
+                lambda: attach_training_assistant(model=wrapped, config=config),
+                dist=self.dist,
+                topology=self.topology,
+                label="training assistant attachment",
+            )
         self.model = wrap_h3_fsdp(
             wrapped,
             local_rank=self.topology.local_rank,
@@ -580,7 +767,7 @@ class H3TrainingRuntime:
         self.reader = self._make_reader()
         self.silence, silence_profile = load_silence_latents(
             str(config["data"]["silence_latents_path"]),
-            pixel_frames=153 if self.stage == "stage1" else 158,
+            pixel_frames=153 if self.stage == "stage1" and not audio_enabled(config) else 158,
         )
         _assert_encoder_silence_identity(self.reader.encoder_profile, silence_profile)
         # Objective RNG advances continuously across microbatches and is
@@ -605,11 +792,21 @@ class H3TrainingRuntime:
         del transformer
 
     def _initialize_adapter(self) -> None:
-        if self.stage != "stage0p5":
+        if self.config["model"].get("frozen_adapter") is not None:
+            return
+        if self.stage != "stage0p5" or (
+            audio_enabled(self.config) and self.checkpoint_cfg.get("initialization")
+        ):
             from .weights import load_initial_weights
 
+            transform = str(self.config["model"].get("camera_translation_transform", "logd4"))
+            init_kwargs = (
+                {"expected_camera_translation_transform": transform}
+                if transform != "logd4"
+                else {}
+            )
             self._weights_id = load_initial_weights(
-                self.checkpoint_cfg["initialization"]["student"], self.lora
+                self.checkpoint_cfg["initialization"]["student"], self.lora, **init_kwargs
             )
 
     def _make_reader(self) -> Any:
@@ -642,7 +839,75 @@ class H3TrainingRuntime:
             self.ema = H3ShardedEMA(self.model, decay=float(state["decay"]), device=self.device)
         self.ema.load_state_dict(state, self.model)
 
+    def _inverse_cfg_kwargs(self) -> dict[str, Any]:
+        inv_cfg = self.train_cfg.get("inverse_cfg")
+        if not (isinstance(inv_cfg, Mapping) and inv_cfg.get("enabled") is True):
+            return {}
+        raw_mode = inv_cfg.get("uncond_mode")
+        uncond_mode = (
+            ("cached_empty" if inv_cfg.get("uncond_prompt_path") is not None else "image_only")
+            if raw_mode is None
+            else str(raw_mode).strip().lower()
+        )
+        uncond_embeds = None
+        uncond_tags = None
+        if uncond_mode == "cached_empty":
+            from .official_codec import load_uncond_prompt_cache
+
+            uncond_embeds, uncond_tags, uncond_profile = _collective_call(
+                lambda: load_uncond_prompt_cache(str(inv_cfg["uncond_prompt_path"])),
+                dist=self.dist,
+                topology=self.topology,
+                label="uncond prompt cache preflight",
+            )
+            self._uncond_prompt_profile = uncond_profile
+        return dict(
+            inverse_cfg_enabled=True,
+            inverse_cfg_uncond_mode=uncond_mode,
+            inverse_cfg_scale=float(inv_cfg["scale"]),
+            inverse_cfg_audio_scale=(
+                None if inv_cfg.get("audio_scale") is None else float(inv_cfg["audio_scale"])
+            ),
+            inverse_cfg_sigma_min=float(
+                0.15 if inv_cfg.get("sigma_min") is None else inv_cfg["sigma_min"]
+            ),
+            inverse_cfg_drop_text_prob=float(
+                0.0 if inv_cfg.get("drop_text_prob") is None else inv_cfg["drop_text_prob"]
+            ),
+            uncond_prompt_embeds=uncond_embeds,
+            uncond_text_token_tags=uncond_tags,
+        )
+
     def _make_core(self) -> Any:
+        if self.stage in {"stage1", "stage1p5"} and audio_enabled(self.config):
+            from .stage1_audio import H3JointStage1Core
+
+            stage1_kwargs: dict[str, Any] = {
+                "camera_translation_transform": str(
+                    self.config.get("model", {}).get("camera_translation_transform", "logd4")
+                ),
+                "video_timestep_shift": float(self.train_cfg.get("video_timestep_shift", 12.0)),
+                "audio_timestep_shift": float(self.train_cfg.get("audio_timestep_shift", 3.0)),
+                "keyframe_noise_augmentation": float(
+                    self.train_cfg.get("keyframe_noise_augmentation", 0.999)
+                ),
+                "timestep_min_sigma": float(self.train_cfg.get("timestep_min_sigma", 0.0)),
+                "timestep_max_sigma": float(self.train_cfg.get("timestep_max_sigma", 1.0)),
+                "max_prior_clean_chunks": int(
+                    self.config.get("model", {}).get("max_prior_clean_chunks", 5)
+                ),
+            }
+            if self.stage == "stage1p5":
+                stage1_kwargs["resampling_forcing"] = self.train_cfg.get("resampling_forcing")
+            stage1_kwargs.update(self._inverse_cfg_kwargs())
+            core_class = H3JointStage1Core
+            if memory_enabled(self.config):
+                from .stage1_memory import H3MemoryStage1Core
+
+                core_class = H3MemoryStage1Core
+            return core_class(
+                self.model, self.silence, self.device, self.train_cfg, **stage1_kwargs
+            )
         if self.stage == "stage1":
             from .stage1 import H3Stage1Core
 
@@ -656,8 +921,34 @@ class H3TrainingRuntime:
                 self.device,
                 self.train_cfg,
                 validation_silence=validation_silence,
+                event_enabled=event_enabled(self.config),
+                max_prior_clean_chunks=int(
+                    self.config.get("model", {}).get("max_prior_clean_chunks", 5)
+                ),
             )
-        return H3Stage0p5Core(self.model, self.silence, self.device)
+        stage0p5_kwargs: dict[str, Any] = {
+            "camera_translation_transform": str(
+                self.config.get("model", {}).get("camera_translation_transform", "logd4")
+            ),
+            "video_timestep_shift": float(self.train_cfg.get("video_timestep_shift", 12.0)),
+            "audio_timestep_shift": float(self.train_cfg.get("audio_timestep_shift", 3.0)),
+            "keyframe_noise_augmentation": float(
+                self.train_cfg.get("keyframe_noise_augmentation", 0.999)
+            ),
+            "coupled_av_timesteps": bool(self.train_cfg.get("coupled_av_timesteps", False)),
+            "timestep_min_sigma": float(self.train_cfg.get("timestep_min_sigma", 0.0)),
+            "timestep_max_sigma": float(self.train_cfg.get("timestep_max_sigma", 1.0)),
+        }
+        if audio_enabled(self.config):
+            stage0p5_kwargs["audio_enabled"] = True
+            stage0p5_kwargs["audio_loss_weight"] = float(self.train_cfg["audio_loss_weight"])
+        stage0p5_kwargs.update(self._inverse_cfg_kwargs())
+        return H3Stage0p5Core(
+            self.model,
+            self.silence,
+            self.device,
+            **stage0p5_kwargs,
+        )
 
     @property
     def global_step(self) -> int:
@@ -685,11 +976,73 @@ class H3TrainingRuntime:
         digest = hashlib.blake2s(state).digest()
         return int.from_bytes(digest[:8], "little") & 0x7FFFFFFF, digest.hex()
 
+    def _prepare_audio_update(self, grad_accum: int) -> None:
+        from solar.training.masked_objective import supervised_mean_scale
+
+        self._audio_batches = [self._next_batch_collective() for _ in range(grad_accum)]
+        totals = self.torch.tensor(
+            [
+                grad_accum,
+                sum(
+                    b.has_audio
+                    and (
+                        self.config["train"]["stage"] not in {"stage1", "stage1p5"}
+                        or bool(b.audio_valid_fraction[:255].sum() > 0)
+                    )
+                    for b in self._audio_batches
+                ),
+            ],
+            device=self.device,
+            dtype=self.torch.float64,
+        )
+        if get_sp_rank() != 0:
+            totals.zero_()
+        if self.dist.is_initialized():
+            self.dist.all_reduce(totals)
+        norm_mode = str(self.config["train"].get("audio_loss_normalization", "supervised_mean"))
+        if norm_mode == "sample_mean":
+            self.core.update_audio_scale = 1.0
+        else:
+            self.core.update_audio_scale = supervised_mean_scale(
+                sample_count=float(totals[0]), supervised_weight=float(totals[1])
+            )
+
+    def _audio_metrics(self) -> Mapping[str, float]:
+        stats = self.core.last_losses
+        totals = self.torch.tensor(
+            [stats["video_loss"], stats["audio_loss"], 1.0, stats["has_audio"]],
+            device=self.device,
+            dtype=self.torch.float64,
+        )
+        if get_sp_rank() != 0:
+            totals.zero_()
+        if self.dist.is_initialized():
+            self.dist.all_reduce(totals)
+        video, audio, count, supervised = totals.tolist()
+        fraction = supervised / count if count else 0.0
+        video, audio = video / count, audio / supervised if supervised else 0.0
+        norm_mode = str(
+            getattr(self, "config", {}).get("train", {}).get(
+                "audio_loss_normalization", "supervised_mean"
+            )
+        )
+        effective_audio = (fraction * audio) if norm_mode == "sample_mean" else audio
+        return {
+            "video_loss": video,
+            "audio_loss": audio,
+            "audio_supervised_fraction": fraction,
+            str(getattr(self, "train_cfg", {}).get("objective", "flow_matching")): video
+            + self.core.audio_loss_weight * effective_audio,
+        }
+
     def train_microbatch(self, micro_index: int, grad_accum: int) -> MicrobatchResult:
         if micro_index == 0:
             self._step_started = time.monotonic()
             self.torch.cuda.reset_peak_memory_stats(self.device)
-        batch = self._next_batch()
+        joint_audio = audio_enabled(self.config)
+        if joint_audio and micro_index == 0:
+            self._prepare_audio_update(grad_accum)
+        batch = self._audio_batches[micro_index] if joint_audio else self._next_batch()
         noise_seed, _ = self._noise_identity()
         identity = BatchIdentity(
             sample_ids=(batch.sample_id,),
@@ -711,9 +1064,12 @@ class H3TrainingRuntime:
             )
             (loss / (int(grad_accum) * get_sp_size())).backward()
         loss_value = float(loss.item())
-        return MicrobatchResult(
-            identity=identity, losses={str(self.train_cfg["objective"]): loss_value}
+        losses = (
+            self._audio_metrics() if joint_audio else {str(self.train_cfg["objective"]): loss_value}
         )
+        if joint_audio and should_sync:
+            self._audio_batches = []
+        return MicrobatchResult(identity=identity, losses=losses)
 
     def _check_finite(self, finite: bool, message: str) -> None:
         if not finite:
@@ -803,14 +1159,18 @@ class H3TrainingRuntime:
                             transaction.path / f"{role}.pt",
                         )
                     torch.save(rank_states, transaction.path / "rank-state.pt")
-                    torch.save(
-                        {
-                            "global_step": int(step),
-                            "weights_id": self._weights_id,
-                            "student_step": self.student_step,
-                        },
-                        transaction.path / "runtime.pt",
-                    )
+                    runtime_payload: dict[str, Any] = {
+                        "global_step": int(step),
+                        "weights_id": self._weights_id,
+                        "student_step": self.student_step,
+                    }
+                    if hasattr(self, "critic_warmup_history"):
+                        runtime_payload.update(
+                            critic_warmup_done=bool(getattr(self, "critic_warmup_done", False)),
+                            critic_warmup_end=int(getattr(self, "critic_warmup_end", 0)),
+                            critic_warmup_history=[list(row) for row in self.critic_warmup_history],
+                        )
+                    torch.save(runtime_payload, transaction.path / "runtime.pt")
                     verified = transaction.commit(
                         step=int(step),
                         contract=self.contract,
@@ -865,10 +1225,33 @@ class H3TrainingRuntime:
             runtime = torch.load(root / "runtime.pt", map_location="cpu", weights_only=True)
             if int(runtime["global_step"]) != verified.step:
                 raise BackendContractError("H3 checkpoint runtime step differs from manifest")
-            if self.stage == "stage2" and int(runtime.get("student_step", -1)) != max(
-                0, (verified.step - 1) // 5
-            ):
-                raise BackendContractError("H3 SGF checkpoint student update count differs")
+            if self.stage == "stage2":
+                from solar.training.sgf import student_update_count
+
+                from .stage2_audio_runtime import adaptive_warmup_enabled
+
+                cfg = getattr(self, "config", None)
+                if (
+                    cfg is not None
+                    and audio_enabled(cfg)
+                    and adaptive_warmup_enabled(self.train_cfg)
+                ):
+                    if not bool(runtime.get("critic_warmup_done", False)):
+                        expected = 0
+                    else:
+                        expected = student_update_count(
+                            verified.step,
+                            self.train_cfg["critic_updates_per_student"],
+                            critic_warmup_steps=int(runtime["critic_warmup_end"]),
+                        )
+                else:
+                    expected = student_update_count(
+                        verified.step,
+                        self.train_cfg["critic_updates_per_student"],
+                        critic_warmup_steps=self.train_cfg.get("critic_warmup_steps"),
+                    )
+                if int(runtime.get("student_step", -1)) != expected:
+                    raise BackendContractError("H3 SGF checkpoint student update count differs")
             adapter = torch.load(
                 root / "adapter.pt",
                 map_location="cpu",
@@ -923,7 +1306,15 @@ class H3TrainingRuntime:
             raise BackendContractError("H3 checkpoint runtime step differs from manifest")
         self._global_step = verified.step
         self.student_step = int(runtime.get("student_step", 0))
+        if "critic_warmup_history" in runtime:
+            self.critic_warmup_done = bool(runtime.get("critic_warmup_done", False))
+            self.critic_warmup_end = int(runtime.get("critic_warmup_end", 0))
+            self.critic_warmup_history = [list(row) for row in runtime["critic_warmup_history"]]
         self._weights_id = verified.manifest_digest
+        for session_attr in ("_student_long_session", "_critic_long_session"):
+            session = getattr(self, session_attr, None)
+            if session is not None:
+                session.reset()
 
     def _verify_resume_checkpoint(self, path: str) -> Any:
         verified = verify_checkpoint(path)
@@ -935,7 +1326,14 @@ class H3TrainingRuntime:
         cpu_rng = self.torch.get_rng_state()
         cuda_rng = self.torch.cuda.get_rng_state(self.device)
         try:
-            return self._validate(step)
+            assistant = getattr(self, "training_assistant", None)
+            with assistant.disabled() if assistant is not None else nullcontext():
+                if getattr(self, "validation_base", None) is not None:
+                    from .stage2_validation import stage2_validation
+
+                    with stage2_validation(self):
+                        return self._validate(step)
+                return self._validate(step)
         finally:
             random.setstate(python_rng)
             np.random.set_state(numpy_rng)
@@ -943,17 +1341,34 @@ class H3TrainingRuntime:
             self.torch.cuda.set_rng_state(cuda_rng, self.device)
 
     def _validate(self, step: int) -> Mapping[str, Any]:
+        val_cfg = self.config["validation"]
+        val_rollout = int(val_cfg.get("rollout_latents", 47 if self.stage == "stage0p5" else 50))
+        val_decode = int(val_cfg.get("decode_latents", 47))
+        val_pixels = int(val_cfg.get("pixel_frames", 158))
         generation = {
             "generation_mode": "bidirectional" if self.stage == "stage0p5" else "autoregressive",
             "sample_solver": {
                 "stage0p5": "shifted-euler-data-ward",
-                "stage1": "flowmap",
+                "stage1": "shifted-euler-data-ward"
+                if self.train_cfg["objective"] == "flow_matching"
+                else "flowmap",
+                "stage1p5": "shifted-euler-data-ward",
                 "stage2": "self_forcing",
             }[self.stage],
-            "train_latent_frames": 45 if self.stage == "stage1" else 47,
-            "rollout_latent_frames": 47 if self.stage == "stage0p5" else 50,
-            "decode_latent_frames": 47,
+            "train_latent_frames": 45 if self.stage in {"stage1", "stage1p5"} else 47,
+            "rollout_latent_frames": val_rollout,
+            "decode_latent_frames": val_decode,
         }
+        if (saved := getattr(self, "validation_base", None)) is not None:
+            generation.update(
+                sample_solver="joint-sgf4",
+                stage2_adapter={
+                    "step": saved.step,
+                    "weight_source": "ema" if saved.files[0].path == "ema.pt" else "live",
+                    "manifest_digest": saved.manifest_digest,
+                    "student_sink_video_latents": self.core.student_sink_video_latents,
+                },
+            )
         sample_count, num_waves = _validation_schedule(
             self.config["validation"],
             self.topology,
@@ -1022,12 +1437,16 @@ class H3TrainingRuntime:
                         "key": batch.sample_id,
                         "plan_fingerprint": batch.plan_fingerprint,
                         "source_pixel_frames": 158,
-                        "output_pixel_frames": 158,
+                        "output_pixel_frames": val_pixels,
                         **generation,
                         "dataset_source": batch.dataset_source,
                         "dataset": batch.dataset_source or batch.sample_id.split("/")[0],
                         "student_step": self.student_step,
-                        "camera_translation_transform": "logd4",
+                        "camera_translation_transform": str(
+                            self.config.get("model", {}).get(
+                                "camera_translation_transform", "logd4"
+                            )
+                        ),
                         "artifact_valid": True,
                     },
                 )
@@ -1111,13 +1530,27 @@ class H3TrainingRuntime:
                 conditioners = None
                 try:
                     for wave_index, batch, case in fixed_cases:
+                        from .long_stage2 import long_stage2_enabled
+
+                        long_val_kwargs = (
+                            {
+                                "decode_latents": val_decode,
+                                "rollout_latents": val_rollout,
+                                "palindrome_cfg": self.config.get("data", {})
+                                .get("long", {})
+                                .get("palindrome"),
+                            }
+                            if long_stage2_enabled(self.config) or val_decode != 47
+                            else {}
+                        )
                         generated_latents = _collective_call(
-                            lambda batch=batch, case=case: self.core.generate(
+                            lambda batch=batch, case=case, kw=long_val_kwargs: self.core.generate(
                                 batch,
                                 noise_seed=case.noise_seed,
                                 num_inference_steps=int(
                                     self.config["validation"]["num_inference_steps"]
                                 ),
+                                **kw,
                             ),
                             dist=self.dist,
                             topology=self.topology,
@@ -1162,7 +1595,12 @@ class H3TrainingRuntime:
                                         device=self.device,
                                         qwen=False,
                                         video_vae=True,
-                                        audio_vae=False,
+                                        audio_vae=audio_enabled(self.config),
+                                        **(
+                                            {"audio_vae_dtype": "float32"}
+                                            if audio_enabled(self.config)
+                                            else {}
+                                        ),
                                         schedulers=False,
                                     )
                                 packaged = package_generated(
@@ -1175,7 +1613,34 @@ class H3TrainingRuntime:
                                     ),
                                     reference_latents=batch.target_latents,
                                     sample_solver=generation["sample_solver"],
+                                    **(
+                                        {
+                                            "audio_vae": conditioners.audio_vae,
+                                            "preencode_version": self.config["data"][
+                                                "preencode_version"
+                                            ],
+                                        }
+                                        if audio_enabled(self.config)
+                                        else {}
+                                    ),
                                 )
+
+                                if audio_enabled(self.config):
+                                    from solar.inference.audio import publish_audio_artifacts
+
+                                    audio_paths = publish_audio_artifacts(
+                                        artifacts=packaged.artifacts,
+                                        destination=comparison_destination,
+                                        slot=active_case.slot,
+                                        run_root=Path(str(self.runtime_cfg["output_dir"])),
+                                    )
+                                    active_case = replace(
+                                        active_case,
+                                        metadata={
+                                            **dict(active_case.metadata),
+                                            "audio_artifacts": audio_paths,
+                                        },
+                                    )
 
                                 class CachedAdapter:
                                     family = "minimax_h3"
@@ -1373,13 +1838,47 @@ def _load_adapter_checkpoint(
     torch: Any,
     expected_contract: CheckpointContract,
     broadcast: bool = True,
+    weight_source: str = "live",
 ) -> str:
+    if weight_source not in {"live", "ema"}:
+        raise BackendContractError("H3 inference weight_source must be live or ema")
     verified = verify_checkpoint(path)
+    if (
+        expected_contract.stage == "stage2"
+        and expected_contract.data_generation == CAMERA_AUDIO_VERSION
+    ):
+        parents = verified.contract.extras.get("initialization")
+        roles = {"student", "teacher", "critic"}
+        if not isinstance(parents, Mapping) or set(parents) not in (roles, roles | {"ema"}):
+            raise BackendContractError(
+                "joint SGF checkpoint lacks three-role initialization identity"
+            )
+        # Inference consumes the saved student; its parent receipts are provenance.
+        # Full training resume still compares the actual three initialized roles.
+        expected_contract = replace(
+            expected_contract, extras={**expected_contract.extras, "initialization": parents}
+        )
     assert_resume_compatible(expected_contract, verified.contract)
     adapter = torch.load(verified.path / "adapter.pt", map_location="cpu", weights_only=True)
     if adapter.get("metadata") != lora.metadata():
         raise BackendContractError("inference LoRA metadata differs")
-    lora.load_state_dict(adapter["state"], broadcast=broadcast)
+    state = adapter["state"]
+    if weight_source == "ema":
+        from .weights import canonical_lora_key
+
+        ema = torch.load(verified.path / "ema.pt", map_location="cpu", weights_only=True)
+        if not isinstance(ema, Mapping) or ema.get("schema") != "solarwm.minimax-h3-ema.v1":
+            raise BackendContractError("H3 checkpoint has no compatible EMA")
+        shadow = ema["shadow"]
+        state = {canonical_lora_key(key): value for key, value in shadow.items()}
+        if len(state) != len(shadow) or set(state) != set(lora.parameter_by_key):
+            raise BackendContractError("H3 inference EMA keys differ")
+        if any(value.dtype != torch.float32 for value in state.values()):
+            raise BackendContractError("H3 inference EMA must contain FP32 tensors")
+        state = {
+            key: value.to(dtype=lora.parameter_by_key[key].dtype) for key, value in state.items()
+        }
+    lora.load_state_dict(state, broadcast=broadcast)
     return verified.manifest_digest
 
 
@@ -1388,6 +1887,7 @@ def _load_lora_checkpoint(
     lora: Any,
     *,
     weight_source: str,
+    expected_camera_translation_transform: str = "logd4",
     broadcast: bool = False,
 ) -> str:
     """Load a Stage0.5 LoRA package without inheriting training state."""
@@ -1401,7 +1901,9 @@ def _load_lora_checkpoint(
         from .weights import load_initial_weights
 
         identity = load_initial_weights(
-            {"path": str(root), "stage": "stage0p5", "weight_source": source}, lora
+            {"path": str(root), "stage": "stage0p5", "weight_source": source},
+            lora,
+            expected_camera_translation_transform=expected_camera_translation_transform,
         )
         if broadcast:
             import torch.distributed as dist
@@ -1439,8 +1941,16 @@ def run_inference(config: Mapping[str, Any]) -> int:
 
     from .fsdp import initialize_distributed, wrap_h3_fsdp
     from .lora import inject_h3_lora
+    from .speedup import activate_speedup_modules
+    from .stage_scope import set_stage
 
+    cuda_mod = getattr(torch, "cuda", None)
+    if callable(getattr(cuda_mod, "is_available", None)) and cuda_mod.is_available():
+        activate_speedup_modules(config)
     stage = str(config["train"]["stage"])
+    set_stage(stage)
+    dataset_audio = audio_enabled(config)
+    infer_audio = inference_audio_enabled(config)
     distributed = config.get("distributed", {})
     configured_sp = int(distributed.get("sequence_parallel_size", 1))
     topology = _topology(sp_size=configured_sp, require_torchrun=True)
@@ -1459,8 +1969,28 @@ def run_inference(config: Mapping[str, Any]) -> int:
     device = torch.device("cuda", topology.local_rank)
     identity = rng_identity("minimax_h3", int(config["data"].get("seed", 42)), topology)
     seed_process(identity.model_init_seed)
+    if dataset_audio and infer_audio:
+        from .long_stage2 import long_stage2_enabled, verify_long_audio_assets
+
+        _collective_call(
+            lambda: (
+                verify_long_audio_assets(config)
+                if long_stage2_enabled(config)
+                else verify_audio_assets(config)
+            ),
+            dist=dist,
+            topology=topology,
+            label="audio corpus/decoder preflight",
+        )
+    if config["model"].get("training_assistant") is not None:
+        _collective_call(
+            lambda: (verify_assistant_assets(config=config), True)[1],
+            dist=dist,
+            topology=topology,
+            label="training assistant base preflight",
+        )
     modules = load_transformer(config["model"], device=device)
-    if stage == "stage1":
+    if stage == "stage1" and config["train"]["objective"] == "anyflow_forward_map":
         modules.transformer.enable_anyflow(float(config["train"]["anyflow_gate"]))
         modules.fp32_fsdp_units = (
             *modules.fp32_fsdp_units,
@@ -1468,6 +1998,15 @@ def run_inference(config: Mapping[str, Any]) -> int:
             modules.transformer.delta_embedding.linear_2,
         )
     modules.transformer.eval().requires_grad_(False)
+    if config["model"].get("frozen_adapter") is not None:
+        _collective_call(
+            lambda: (merge_frozen_adapter(model=modules.transformer, config=config), True)[1],
+            dist=dist,
+            topology=topology,
+            label="frozen Stage1 adapter merge",
+        )
+    if event_enabled(config):
+        modules.transformer.event_enabled = True
     base_model = _base_model_load_receipt(config["model"], modules.transformer)
     model, lora = inject_h3_lora(
         modules.transformer,
@@ -1494,13 +2033,14 @@ def run_inference(config: Mapping[str, Any]) -> int:
     try:
         silence, silence_profile = load_silence_latents(
             str(config["data"]["silence_latents_path"]),
-            pixel_frames=153 if stage == "stage1" else 158,
+            pixel_frames=153 if stage == "stage1" and not audio_enabled(config) else 158,
         )
         _assert_encoder_silence_identity(stream.encoder_profile, silence_profile)
         expected_contract = _checkpoint_contract(
             encoder_profile=stream.encoder_profile,
             silence_profile=silence_profile,
             base_model=base_model,
+            **({"config": config} if audio_enabled(config) or event_enabled(config) else {}),
         )
         checkpoint_path = str(
             config.get("checkpoint", {}).get("resume_from")
@@ -1509,7 +2049,12 @@ def run_inference(config: Mapping[str, Any]) -> int:
         ).strip()
         checkpoint_cfg = config.get("checkpoint", {})
         checkpoint_format = str(checkpoint_cfg.get("format", "solarwm")).strip().lower()
-        if checkpoint_path and stage != "stage0p5":
+        if (
+            checkpoint_path
+            and stage != "stage0p5"
+            and not audio_enabled(config)
+            and not event_enabled(config)
+        ):
             from .weights import load_initial_weights
 
             weights_id = _collective_call(
@@ -1531,6 +2076,9 @@ def run_inference(config: Mapping[str, Any]) -> int:
                     checkpoint_path,
                     lora,
                     weight_source=str(checkpoint_cfg.get("weight_source", "")),
+                    expected_camera_translation_transform=config["model"][
+                        "camera_translation_transform"
+                    ],
                     broadcast=False,
                 ),
                 dist=dist,
@@ -1545,6 +2093,11 @@ def run_inference(config: Mapping[str, Any]) -> int:
                     torch=torch,
                     expected_contract=expected_contract,
                     broadcast=False,
+                    **(
+                        {"weight_source": checkpoint_cfg.get("weight_source", "live")}
+                        if audio_enabled(config) or event_enabled(config)
+                        else {}
+                    ),
                 ),
                 dist=dist,
                 topology=topology,
@@ -1591,15 +2144,20 @@ def run_inference(config: Mapping[str, Any]) -> int:
                     "plan_fingerprint": batch.plan_fingerprint,
                     "source_pixel_frames": 158,
                     "output_pixel_frames": 158,
-                    "train_latent_frames": 45 if stage == "stage1" else 47,
+                    "train_latent_frames": 45 if stage in {"stage1", "stage1p5"} else 47,
                     "rollout_latent_frames": 47 if stage == "stage0p5" else 50,
                     "generation_mode": "bidirectional" if stage == "stage0p5" else "autoregressive",
                     "sample_solver": {
                         "stage0p5": "shifted-euler-data-ward",
-                        "stage1": "flowmap",
+                        "stage1": "shifted-euler-data-ward"
+                        if config["train"]["objective"] == "flow_matching"
+                        else "flowmap",
+                        "stage1p5": "shifted-euler-data-ward",
                         "stage2": "self_forcing",
                     }[stage],
-                    "camera_translation_transform": "logd4",
+                    "camera_translation_transform": str(
+                        config["model"].get("camera_translation_transform", "logd4")
+                    ),
                     "artifact_valid": True,
                 },
             )
@@ -1616,19 +2174,84 @@ def run_inference(config: Mapping[str, Any]) -> int:
             fixed_cases.append((wave_index, batch, case))
     finally:
         stream.close()
-    if stage == "stage1":
+    if stage in {"stage1", "stage1p5"} and dataset_audio:
+        from .stage1_audio import H3JointStage1Core
+
+        core_class = H3JointStage1Core
+        if memory_enabled(config):
+            from .stage1_memory import H3MemoryStage1Core
+
+            core_class = H3MemoryStage1Core
+        extra_inf_kwargs: dict[str, Any] = {}
+        extra_inf_kwargs["max_prior_clean_chunks"] = int(
+            config["model"].get("max_prior_clean_chunks", 5)
+        )
+        if stage == "stage1p5":
+            extra_inf_kwargs["resampling_forcing"] = config["train"].get("resampling_forcing")
+        core = core_class(
+            model,
+            silence,
+            device,
+            config["train"],
+            camera_translation_transform=str(
+                config["model"].get("camera_translation_transform", "logd4")
+            ),
+            video_timestep_shift=float(config["train"].get("video_timestep_shift", 12.0)),
+            audio_timestep_shift=float(config["train"].get("audio_timestep_shift", 3.0)),
+            keyframe_noise_augmentation=float(
+                config["train"].get("keyframe_noise_augmentation", 0.999)
+            ),
+            **extra_inf_kwargs,
+        )
+    elif stage == "stage1":
         from .stage1 import H3Stage1Core
 
         validation_silence, _ = load_silence_latents(
             str(config["data"]["silence_latents_path"]), pixel_frames=170
         )
-        core = H3Stage1Core(model, silence, device, config["train"], validation_silence)
+        core = H3Stage1Core(
+            model,
+            silence,
+            device,
+            config["train"],
+            validation_silence,
+            event_enabled=event_enabled(config),
+            max_prior_clean_chunks=int(config["model"].get("max_prior_clean_chunks", 5)),
+        )
     elif stage == "stage2":
-        from .stage2 import H3SGFCore
+        if infer_audio:
+            from .stage2_audio import H3JointSGFCore
 
-        core = H3SGFCore(model, silence, device)
+            core = H3JointSGFCore(
+                model,
+                silence,
+                device,
+                config["train"],
+                camera_translation_transform=config["model"]["camera_translation_transform"],
+            )
+        else:
+            from .stage2 import H3SGFCore
+
+            core = H3SGFCore(model, silence, device)
     else:
-        core = H3Stage0p5Core(model, silence, device)
+        core = H3Stage0p5Core(
+            model,
+            silence,
+            device,
+            camera_translation_transform=str(
+                config["model"].get("camera_translation_transform", "logd4")
+            ),
+            video_timestep_shift=float(config["train"].get("video_timestep_shift", 12.0)),
+            audio_timestep_shift=float(config["train"].get("audio_timestep_shift", 3.0)),
+            keyframe_noise_augmentation=float(
+                config["train"].get("keyframe_noise_augmentation", 0.999)
+            ),
+            **(
+                {"audio_enabled": True, "audio_loss_weight": config["train"]["audio_loss_weight"]}
+                if infer_audio
+                else {}
+            ),
+        )
     conditioners = None
     comparison_destination = Path(str(config["runtime"]["output_dir"])) / "inference"
     for wave_index, batch, case in fixed_cases:
@@ -1642,6 +2265,8 @@ def run_inference(config: Mapping[str, Any]) -> int:
             topology=topology,
             label=f"inference wave {wave_index} generation",
         )
+        if not infer_audio and hasattr(generated_latents, "video"):
+            generated_latents = generated_latents.video
         output_error = ""
         if get_sp_rank() == 0:
             try:
@@ -1651,7 +2276,8 @@ def run_inference(config: Mapping[str, Any]) -> int:
                         device=device,
                         qwen=False,
                         video_vae=True,
-                        audio_vae=False,
+                        audio_vae=infer_audio,
+                        **({"audio_vae_dtype": "float32"} if infer_audio else {}),
                         schedulers=False,
                     )
                 packaged = package_generated(
@@ -1662,7 +2288,28 @@ def run_inference(config: Mapping[str, Any]) -> int:
                     num_inference_steps=int(config["validation"]["num_inference_steps"]),
                     reference_latents=batch.target_latents,
                     sample_solver=str(case.metadata["sample_solver"]),
+                    **(
+                        {
+                            "audio_vae": conditioners.audio_vae,
+                            "preencode_version": config["data"]["preencode_version"],
+                        }
+                        if infer_audio
+                        else {}
+                    ),
                 )
+
+                if infer_audio:
+                    from solar.inference.audio import publish_audio_artifacts
+
+                    audio_paths = publish_audio_artifacts(
+                        artifacts=packaged.artifacts,
+                        destination=comparison_destination,
+                        slot=case.slot,
+                        run_root=Path(str(config["runtime"]["output_dir"])),
+                    )
+                    case = replace(
+                        case, metadata={**dict(case.metadata), "audio_artifacts": audio_paths}
+                    )
 
                 class CachedAdapter:
                     family = "minimax_h3"

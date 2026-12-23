@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 from solar.backends.minimax_h3 import sgf_attention as native_attention
 from solar.backends.minimax_h3 import sgf_rollout as native_rollout
-from solar.backends.minimax_h3.torch_prope import prope_qkv_separate
+from deploy.solar_wm.shared.runtime.legacy_prope import original_camera, prope_qkv_separate
 
 
 NATIVE_SOURCE=Path(native_attention.__file__)
@@ -144,7 +144,7 @@ def candidate_sgf_attention(q,k,v,*,control:H3SGFAttention,layer:int,apply_rotar
 
 @contextmanager
 def installed_candidate():
-    """Own and restore exactly the two H3 source-level effect ports."""
+    """Bind packed history and keep delegated SGF calls on the same camera math."""
     if hashlib.sha256(NATIVE_SOURCE.read_bytes()).hexdigest()!=NATIVE_SHA:
         raise RuntimeError('native SGF attention source changed')
     if hashlib.sha256(ROLLOUT_SOURCE.read_bytes()).hexdigest()!=ROLLOUT_SHA:
@@ -156,7 +156,8 @@ def installed_candidate():
     native_attention.sgf_attention=candidate_sgf_attention
     native_rollout.H3RawKVCache=PackedHistoryCache
     try:
-        yield
+        with original_camera(native_attention):
+            yield
     finally:
         changed=(native_attention.sgf_attention is not candidate_sgf_attention
                  or native_rollout.H3RawKVCache is not PackedHistoryCache)

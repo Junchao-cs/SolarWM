@@ -210,6 +210,20 @@ class CheckpointTransaction:
 
 def verify_checkpoint(path: str | Path) -> VerifiedCheckpoint:
     """Validate a v2 checkpoint's small metadata, inventory, paths, and sizes."""
+    return _verify_checkpoint(path, component=None)
+
+
+def verify_checkpoint_component(path: str | Path, component: str) -> VerifiedCheckpoint:
+    """Verify one staged weight component against the original committed manifest.
+
+    For frozen weight imports only. Full resume always uses verify_checkpoint.
+    """
+    if component not in {"adapter.pt", "ema.pt"}:
+        raise CheckpointError("expected a live or EMA adapter")
+    return _verify_checkpoint(path, component=component)
+
+
+def _verify_checkpoint(path: str | Path, *, component: str | None) -> VerifiedCheckpoint:
     root = Path(path).resolve()
     complete_path = root / _COMPLETE
     manifest_path = root / _MANIFEST
@@ -247,11 +261,17 @@ def verify_checkpoint(path: str | Path) -> VerifiedCheckpoint:
         relative = Path(record.path)
         if relative.is_absolute() or ".." in relative.parts:
             raise CheckpointError(f"checkpoint manifest has unsafe path {record.path!r}")
+        if component is not None and record.path != component:
+            continue
         target = root / relative
         if not target.is_file() or target.is_symlink():
             raise CheckpointError(f"checkpoint file is missing: {record.path}")
         if target.stat().st_size != record.size:
             raise CheckpointError(f"checkpoint file size differs: {record.path}")
+    if component is not None:
+        files = tuple(f for f in files if f.path == component)
+        if not files:
+            raise CheckpointError(f"missing checkpoint component: {component}")
     return VerifiedCheckpoint(root, step, contract, files, metadata, manifest_digest)
 
 

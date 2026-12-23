@@ -6,7 +6,7 @@ a slice copy, permute copies, a batched 4x4 GEMM and a full-width cat, each a pa
 tensor. This kernel reads every row once and writes the result once: the first 96 channels
 are copied, each of the eight 4-vectors of the last 32 channels is multiplied by the row's
 4x4 matrix with FP32 accumulation and rounded to BF16 (the einsum's precision; the order
-of the four-term sum may differ from the tensor-core kernel in the last FP32 bit, tier N1).
+of the four-term sum may differ from the tensor-core kernel in the last FP32 bit).
 
 The backward is the same kernel with the transposed matrices (the matrices come from the
 camera metadata and never require gradients). No atomics: deterministic.
@@ -155,7 +155,7 @@ def prope_project(x: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
     return _FusedProjection.apply(x, matrix.detach())
 
 
-# ------------------------------------------------------------------ SGF rotary + PRoPE in one pass
+# SGF rotary + PRoPE in one pass
 #
 # ``_suffix(_apply_rotary_emb(x, cos, sin).transpose(1, 2), project(M)).transpose(1, 2)`` for
 # ``x`` [B, S, H, 128] (BSHD): rotate-half MM-RoPE on channels [0, 96) with BF16 cos/sin,
@@ -322,7 +322,7 @@ def rope_prope(
     return _RopeProject.apply(x, cos, sin, matrix)
 
 
-# ------------------------------------------------------ coalesced variants (SOLARWM_H3_PROPE_V2=1)
+# coalesced variants (SOLARWM_H3_PROPE_V2=1)
 #
 # Same arithmetic as the kernels above (the same four-term FP32 expression per output, so the
 # results are bitwise equal to them), but the 32 camera channels of a row are loaded and stored

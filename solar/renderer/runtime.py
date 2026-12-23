@@ -61,6 +61,11 @@ def read_adapter(path: str) -> dict[str, Any]:
 
 
 class RendererTrainingRuntime(H3TrainingRuntime):
+    def _before_adapter(self, transformer: Any) -> None:
+        from .speedups import configure_training_kernels
+
+        configure_training_kernels(transformer)
+
     def _check_finite(self, finite: bool, message: str) -> None:
         if self.dist.is_initialized():
             flag = self.torch.tensor(int(finite), dtype=self.torch.int32, device=self.device)

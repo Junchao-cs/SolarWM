@@ -71,7 +71,22 @@ def build_parser() -> argparse.ArgumentParser:
             child.add_argument(
                 "--memory-lora",
                 type=Path,
-                help="LIVE Memory checkpoint directory (or adapter.pt with receipts)",
+                help="Memory checkpoint directory (adapter.pt also accepted for video only)",
+            )
+            audio = child.add_mutually_exclusive_group()
+            audio.add_argument(
+                "--audio",
+                dest="audio_enabled",
+                action="store_true",
+                default=None,
+                help="enable H3 joint audio/video inference",
+            )
+            audio.add_argument(
+                "--no-audio",
+                dest="audio_enabled",
+                action="store_false",
+                default=None,
+                help="disable H3 joint audio generation and emit video only",
             )
 
     config = commands.add_parser("config", help="resolve and inspect a run config")
@@ -163,15 +178,19 @@ def _run_backend(args: argparse.Namespace) -> int:
     overrides = list(args.set)
     memory_enabled = getattr(args, "memory_enabled", None)
     memory_lora = getattr(args, "memory_lora", None)
+    audio_enabled = getattr(args, "audio_enabled", None)
     if memory_enabled is not None:
         overrides.append("inference.memory.enabled=" + json.dumps(memory_enabled))
     if memory_lora is not None:
         overrides.append("inference.memory.path=" + json.dumps(str(memory_lora)))
+    if audio_enabled is not None:
+        overrides.append("inference.audio=" + json.dumps(audio_enabled))
     resolved = load_config(args.config, overrides)
-    if (memory_enabled is not None or memory_lora is not None) and str(
-        resolved.values.get("model", {}).get("family", "")
-    ).replace("-", "_") != "minimax_h3":
+    family_norm = str(resolved.values.get("model", {}).get("family", "")).replace("-", "_")
+    if (memory_enabled is not None or memory_lora is not None) and family_norm != "minimax_h3":
         raise SolarWMError("--memory/--no-memory/--memory-lora are H3 inference options")
+    if audio_enabled is not None and family_norm != "minimax_h3":
+        raise SolarWMError("--audio/--no-audio are H3 inference options")
     reject_inline_secrets(resolved.values)
     configured_action = str(resolved.values["action"])
     if configured_action != args.command:

@@ -26,6 +26,10 @@ Third-party source included in this repository
     causal.py, preencode.py, and silence.py, with docs/solar_renderer/ updates.
     Renderer-specific causal and silence changes are isolated from the shared
     MiniMax-H3 backend.
+    Optional Hopper training kernels and probes are adapted from SolarRenderer
+    revision 0ca4f5e45b062cc9e9aee506de46aabdc22e4c3d for the shared H3 backend.
+    FlashAttention Hopper sources in solar/renderer/hopper_src/ are distributed
+    under BSD-3-Clause. See the LICENSE and AUTHORS included in that directory.
     Reactor optimization helpers also accept the merged native model as well
     as the earlier PEFT-wrapped model in this SolarWM adaptation.
     MiniMax-H3 and SolarRenderer model weights are obtained separately and

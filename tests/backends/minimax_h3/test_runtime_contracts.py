@@ -185,6 +185,14 @@ def test_h3_stage0p5_inference_loads_published_ema_and_checks_stage(tmp_path, st
             _load_lora_checkpoint(str(root), lora, weight_source="ema")
         assert torch.count_nonzero(parameter) == 0
     else:
+        with pytest.raises(BackendContractError, match="camera"):
+            _load_lora_checkpoint(
+                str(root),
+                lora,
+                weight_source="ema",
+                expected_camera_translation_transform="linear_d32",
+            )
+        assert torch.count_nonzero(parameter) == 0
         identity = _load_lora_checkpoint(str(root), lora, weight_source="ema")
         assert identity == "stage0p5:ema:step=10500"
         assert torch.equal(parameter, values["block.lora_A.weight"].to(torch.bfloat16))

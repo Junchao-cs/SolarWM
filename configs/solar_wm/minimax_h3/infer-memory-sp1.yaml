@@ -113,7 +113,7 @@ validation:
   balance_by_dataset: true
 checkpoint:
   resume_from: /path/to/SolarWM-h3-33B-sgf-stage2-158f-fix
-  weight_source: ema
+  weight_source: ema/live
 runtime:
   output_dir: /path/to/outputs/memory
 inference:
@@ -128,7 +128,7 @@ inference:
     enabled: false
     path: /path/to/models/memory
     expected_step: 1050
-    weight_source: live
+    weight_source: ema/live
     top_k: 5
     recent_chunks: 5
     save_bank: false

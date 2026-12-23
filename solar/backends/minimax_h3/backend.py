@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -9,6 +10,8 @@ from typing import Any
 from solar.errors import BackendContractError
 
 from .config import validate_h3_config
+from .memory_config import memory_enabled
+from .speedup import apply_speedup_environment
 
 
 @dataclass(frozen=True)
@@ -26,12 +29,18 @@ class MiniMaxH3Backend:
 
     def train(self, config: Mapping[str, Any]) -> int:
         self.validate_config(config)
+        if memory_enabled(config):
+            # Mixed Memory/AV token counts fragment the CUDA allocator. Set this
+            # before runtime imports torch, while preserving launcher overrides.
+            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        apply_speedup_environment(config)
         from .runtime import run_training
 
         return int(run_training(config))
 
     def infer(self, config: Mapping[str, Any]) -> int:
         self.validate_config(config)
+        apply_speedup_environment(config)
         from .runtime import run_inference
 
         return int(run_inference(config))

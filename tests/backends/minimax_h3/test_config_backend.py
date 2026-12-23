@@ -12,6 +12,7 @@ from solar.backends import load_backend
 from solar.backends.minimax_h3.config import validate_h3_config
 from solar.config import load_config
 from solar.errors import ConfigurationError
+from tests.backends.minimax_h3.audio_recipes import STAGE1
 
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = ROOT / "configs/solar_wm/minimax_h3/stage0p5-158f-lora384-sp2.yaml"
@@ -52,6 +53,29 @@ def test_h3_rejects_an_invalid_shard_prefetch_depth() -> None:
     config = _config()
     config["data"]["gcs_prefetch_shards"] = -1
     with pytest.raises(ConfigurationError, match="gcs_prefetch_shards"):
+        validate_h3_config(config)
+
+
+@pytest.mark.parametrize("warmup", [0, 200, 500])
+def test_audio_stage1_accepts_a_tuned_optimizer(tmp_path, warmup) -> None:
+    config = load_config(STAGE1).mutable_copy()
+    config["train"]["optimizer"].update(learning_rate=1.5e-5, warmup_steps=warmup)
+    tuned = tmp_path / "tuned.yaml"
+    tuned.write_text(yaml.safe_dump(config))
+    resolved = load_config(tuned)
+    assert resolved.values["train"]["optimizer"]["learning_rate"] == 1.5e-5
+    assert resolved.values["train"]["optimizer"]["warmup_steps"] == warmup
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [("learning_rate", value) for value in (0, -1e-5, float("nan"), float("inf"), True, "1e-5")]
+    + [("warmup_steps", value) for value in (-1, 1.5, True, "200")],
+)
+def test_audio_stage1_rejects_invalid_optimizer_values(key, value) -> None:
+    config = load_config(STAGE1).mutable_copy()
+    config["train"]["optimizer"][key] = value
+    with pytest.raises(ConfigurationError, match=key):
         validate_h3_config(config)
 
 

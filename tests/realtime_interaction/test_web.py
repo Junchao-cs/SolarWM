@@ -37,6 +37,14 @@ def deployment(request, tmp_path, backend_module):
     return config, request.param
 
 
+def test_configured_model_resolves_weight_choices(deployment):
+    config, _ = deployment
+    model = json.loads(Path(config["model_config"]).read_text())
+    assert model["checkpoint"]["weight_source"] == "ema"
+    if "memory" in model["inference"]:
+        assert model["inference"]["memory"]["weight_source"] == "live"
+
+
 def test_configured_vae_options_and_default_are_served(deployment, tmp_path, backend_module):
     State = importlib.import_module(backend_module.__name__ + ".runtime.state").State
     serve = importlib.import_module(backend_module.__name__ + ".server").serve

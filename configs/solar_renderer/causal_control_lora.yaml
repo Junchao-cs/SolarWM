@@ -65,7 +65,7 @@ checkpoint:
     student:
       path: /path/to/control_lora_checkpoint
       stage: stage0p5
-      weight_source: live
+      weight_source: ema/live
   save_every_steps: 1600
   ema:
     enabled: true

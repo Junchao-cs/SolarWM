@@ -25,6 +25,41 @@ install the matching `fsspec` backend for remote data. The commands below use
 local paths, including the worker-index merge. Replace the `/path/to/...`
 values before launching.
 
+## Optional Hopper training kernels
+
+Use these switches in the renderer training shell before invoking the recipes below:
+
+```bash
+export SOLAR_HOPPER_ATTENTION=1 SOLAR_HOPPER_FWD192=1
+export SOLAR_FUSED_ADALN=1 SOLAR_FUSED_QK_ROPE=1 SOLAR_SP_PACK_B1=1
+```
+
+For **bidirectional control only**, also set `SOLAR_ATTN_CPU_CACHE=24` in the
+environment of that command. This saves attention outputs for every block
+and offloads the first 24 to pinned host memory (about 25 GB per GPU).
+Leave it unset for the other three recipes. Setting it to zero saves all
+outputs on the GPU. With all switches unset, the recipes use their existing
+attention and checkpointing settings.
+
+The first Hopper attention launch compiles the bundled bf16, head-dimension-128
+FlashAttention kernels. Use the renderer's PyTorch 2.8 CUDA environment with
+NVCC, Ninja and the NGC CUTLASS headers, or point `SOLAR_CUTLASS_INCLUDE`
+at a CUTLASS include directory. Set `TORCH_EXTENSIONS_DIR` to reuse the build.
+Block-causal attention keeps its segmented kernels.
+
+The [upstream benchmark](https://github.com/Enderfga/SolarRenderer/pull/7)
+reported these seconds per step on eight H200s:
+
+| Recipe | Default | With switches | Speedup |
+|---|---:|---:|---:|
+| Bidirectional control | 80.8 | 59.7 | 1.35× |
+| Bidirectional four-step | 254.5 | 145.4 | 1.75× |
+| Causal control | 60.5 | 55.4 | 1.09× |
+| Causal four-step | 74.6 | 53.7 | 1.39× |
+
+Upstream validated the full bidirectional control run and compared short runs
+for the other recipes. These timings apply to the standalone upstream setup.
+
 ## Prepare training data
 
 

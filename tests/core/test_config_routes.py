@@ -64,12 +64,21 @@ def test_unregistered_stage_is_rejected(tmp_path: Path) -> None:
         load_config(_write(tmp_path, values))
 
 
-def test_h3_requires_logd4(tmp_path: Path) -> None:
-    values = _base()
-    values["model"]["family"] = "minimax_h3"
-    values["data"]["pixel_frames"] = 158
-    with pytest.raises(ConfigurationError, match="requires logd4"):
-        load_config(_write(tmp_path, values))
+def test_h3_accepts_linear_and_logd4_camera_transforms(tmp_path: Path) -> None:
+    for transform in ("linear", "linear_d4", "linear_d5", "logd4"):
+        values = _base()
+        values["model"]["family"] = "minimax_h3"
+        values["model"]["camera_translation_transform"] = transform
+        values["data"]["pixel_frames"] = 158
+        resolved = load_config(_write(tmp_path, values))
+        assert resolved.values["model"]["camera_translation_transform"] == transform
+
+    invalid = _base()
+    invalid["model"]["family"] = "minimax_h3"
+    invalid["model"]["camera_translation_transform"] = "polar"
+    invalid["data"]["pixel_frames"] = 158
+    with pytest.raises(ConfigurationError, match="camera_translation_transform"):
+        load_config(_write(tmp_path, invalid))
 
 
 def test_unknown_top_level_key_fails(tmp_path: Path) -> None:

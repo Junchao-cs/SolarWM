@@ -196,3 +196,42 @@ def test_tiny_model_segment_plan_matches_dense_attention_and_excludes_future(
     torch.testing.assert_close(
         changed_output[:, first_output], actual[0][:, first_output], rtol=0, atol=0
     )
+
+
+def test_renderer_hopper_override_is_local_to_dense_training_blocks(monkeypatch):
+    from solar.backends.minimax_h3.model import dispatch_attention_fn
+    from solar.renderer import hopper_attention
+    from solar.renderer.speedups import configure_training_kernels
+
+    model = tiny_model()
+    reference = tiny_model()
+    block = model.transformer_blocks[0]
+    calls = []
+
+    def dense_attention(q, k, v):
+        calls.append(q.shape)
+        return dispatch_attention_fn(q, k, v, backend=block.attn.processor._attention_backend)
+
+    monkeypatch.setattr(hopper_attention, "initialize", lambda: None)
+    monkeypatch.setattr(hopper_attention, "attention", dense_attention)
+    monkeypatch.setenv("SOLAR_HOPPER_ATTENTION", "1")
+    monkeypatch.setenv("SOLAR_SP_PACK_B1", "1")
+    monkeypatch.setenv("SOLAR_ATTN_CPU_CACHE", "0")
+    configure_training_kernels(model)
+    assert block._renderer_attention_offload is False
+    assert callable(block.attn._renderer_sp_exchange)
+    assert not hasattr(reference.transformer_blocks[0].attn, "_renderer_dense_attention")
+
+    args, plan, _rows = packed_inputs(model)
+    for mask, expected_calls in ((None, 1), (plan, 0)):
+        calls.clear()
+        actual = output_and_gradients(
+            model, differentiable_inputs(args), attention_mask=mask, fused_prope=False
+        )
+        expected = output_and_gradients(
+            reference, differentiable_inputs(args), attention_mask=mask, fused_prope=False
+        )
+        assert len(calls) == expected_calls
+        for group, other in zip(actual, expected, strict=True):
+            for value, target in zip(group, other, strict=True):
+                torch.testing.assert_close(value, target, rtol=0, atol=0)

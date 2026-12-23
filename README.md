@@ -6,13 +6,22 @@
 
 **Solar** is an open framework for interactive world models, spanning open data,
 scalable training, long-horizon video generation, and real-time deployment.
-This repository contains code for [**SolarWM**](https://junchao-cs.github.io/SolarWM-Web/)
-and [**SolarRenderer**](https://enderfga.cn/SolarRenderer).
+This repository contains code for [**SolarWM-Lite**](https://junchao-cs.github.io/SolarWM-Web/),
+[**SolarWM**](https://junchao-cs.github.io/SolarWM-Web/v1/index.html), and [**SolarRenderer**](https://enderfga.cn/SolarRenderer).
 See [Install](#install) for setup, [Data](#data) for datasets, and
 [Documentation](#documentation) for training, inference, and deployment guides.
 
 <p align="left">
-  <strong>SolarWM</strong> &nbsp; <a href="https://junchao-cs.github.io/SolarWM-Web/"><img alt="Project page" src="https://img.shields.io/badge/-Project%20Page-0A66C2?logo=googlechrome&amp;logoColor=white&amp;labelColor=555"></a>
+  <strong>SolarWM-Lite</strong> &nbsp; <a href="https://junchao-cs.github.io/SolarWM-Web/"><img alt="SolarWM-Lite project page" src="https://img.shields.io/badge/-Project%20Page-0A66C2?logo=googlechrome&amp;logoColor=white&amp;labelColor=555"></a>
+  <img alt="SolarWM-Lite paper (coming soon)" src="https://img.shields.io/badge/Paper-coming%20soon-lightgrey">
+  <a href="https://modelscope.ai/datasets/Junchao-cs/SolarWM-Lite-Data/files"><img alt="SolarWM-Lite dataset files on ModelScope" src="https://img.shields.io/badge/-Dataset-624AFF?logo=modelscope&amp;logoColor=white&amp;labelColor=555"></a>
+  <a href="https://huggingface.co/junchaoh-cs/SolarWM-Lite-H3-33B"><img alt="SolarWM-Lite model weights" src="https://img.shields.io/badge/%F0%9F%A4%97-Model%20Weights-yellow"></a>
+  <a href="docs/solar_wm_audio/README.md"><img alt="SolarWM-Lite documentation" src="https://img.shields.io/badge/-Docs-526A78?logo=readthedocs&amp;logoColor=white"></a>
+  <a href="deploy/solar_wm_audio/"><img alt="SolarWM-Lite realtime deployment" src="https://img.shields.io/badge/%E2%9A%A1-Realtime-067A6F"></a>
+</p>
+
+<p align="left">
+  <strong>SolarWM</strong> &nbsp; <a href="https://junchao-cs.github.io/SolarWM-Web/v1/index.html"><img alt="Project page" src="https://img.shields.io/badge/-Project%20Page-0A66C2?logo=googlechrome&amp;logoColor=white&amp;labelColor=555"></a>
   <a href="https://arxiv.org/pdf/2609.02886"><img alt="Paper" src="https://img.shields.io/badge/-Paper-B31B1B?logo=arxiv&amp;logoColor=white&amp;labelColor=555"></a>
   <a href="https://huggingface.co/datasets/junchaoh-cs/SolarWM-Data"><img alt="Hugging Face dataset" src="https://img.shields.io/badge/%F0%9F%A4%97-Dataset-yellow"></a>
   <a href="https://modelscope.cn/datasets/junchao2003/SolarWM-Data"><img alt="ModelScope dataset" src="https://img.shields.io/badge/-Dataset-624AFF?logo=modelscope&amp;logoColor=white&amp;labelColor=555"></a>
@@ -37,9 +46,18 @@ See [Install](#install) for setup, [Data](#data) for datasets, and
 
 <table class="demo-gallery">
 <tr>
-<td width="50%" align="center" valign="top">
+<td width="34%" align="center" valign="top">
+  <a href="https://junchao-cs.github.io/SolarWM-Web/#film">
+    <img src="assets/solarwm-lite-demo.gif" width="300" alt="SolarWM-Lite demo showing a penguin on a waterslide, a water dragon, a phoenix, and a glowing whale">
+  </a>
+  <br>
+  <strong>SolarWM-Lite</strong> · Real-time camera control, text-driven events, and stereo audio.
+  <br>
+  <a href="https://junchao-cs.github.io/SolarWM-Web/#film">▶ Watch the full demo</a>
+</td>
+<td width="33%" align="center" valign="top">
   <a href="https://www.youtube.com/watch?v=dLwQ9LHMw-g">
-    <img src="assets/solarwm-demo.gif" width="360" alt="Watch the SolarWM demo: camera-controlled exploration across diverse generated worlds">
+    <img src="assets/solarwm-demo.gif" width="300" alt="Watch the SolarWM demo: camera-controlled exploration across diverse generated worlds">
   </a>
   <br>
   <strong>SolarWM</strong> · Real-time interaction, continuous exploration, and diverse generated worlds.
@@ -47,9 +65,9 @@ See [Install](#install) for setup, [Data](#data) for datasets, and
   <a href="https://www.youtube.com/watch?v=dLwQ9LHMw-g">▶ Watch on YouTube</a>
 </td>
 
-<td width="50%" align="center" valign="top">
+<td width="33%" align="center" valign="top">
   <a href="https://enderfga.cn/SolarRenderer">
-    <img src="assets/solarrenderer-demo.gif" width="360" alt="SolarRenderer demo: structure-conditioned video rendering">
+    <img src="assets/solarrenderer-demo.gif" width="300" alt="SolarRenderer demo: structure-conditioned video rendering">
   </a>
   <br>
   <strong>SolarRenderer</strong> · Four-step, structure-conditioned video rendering.
@@ -63,6 +81,8 @@ See [Install](#install) for setup, [Data](#data) for datasets, and
 
 ## 📰 News
 
+- **December 22, 2026** · We release **SolarWM-Lite**, an upgrade that adds stereo audio to SolarWM. [Project](https://junchao-cs.github.io/SolarWM-Web/) · [Training](docs/solar_wm_audio/README.md#training-stages) · [Inference](docs/solar_wm_audio/inference.md) · [Weights](https://huggingface.co/junchaoh-cs/SolarWM-Lite-H3-33B) · [Event and Memory training code and data](docs/solar_wm_audio/README.md#event-and-memory-training)
+
 - **November 20, 2026:** We speed up **SolarWM-H3 training by 1.9–2.1×** across Stage0.5, Stage1, and Stage2 (1.85× / 2.12× / 1.88×) with matching training trajectories, thanks to [ResearchBoost-Agent](https://github.com/DAGroup-PKU/ResearchBoost-Agent).
 
 - **November 5, 2026:** We release **SolarWM-H3 Memory** ([Blog](https://solarx-team.github.io/SolarWM-H3-Memory) · [Weights](https://huggingface.co/junchaoh-cs/SolarWM-H3-33B/tree/main/SolarWM-h3-33B-memory-stage1-158f) · [Usage](docs/solar_wm/backends/minimax-h3.md#enable-memory)), improving long-term scene consistency and preserving visual details across revisits.
@@ -75,7 +95,7 @@ See [Install](#install) for setup, [Data](#data) for datasets, and
 
 - **September 13, 2026:** We release **SolarWM-H3** ([Guide](docs/solar_wm/backends/minimax-h3.md)), the first MiniMax-H3-based world model for **streaming, few-step interaction**. Training and inference code, [model weights](https://huggingface.co/junchaoh-cs/SolarWM-H3-33B), and [pre-encoded training data](docs/solar_wm/latent-wds.md) are available for all three stages.
 
-- **September 3, 2026:** We open-source **SolarWM** ([Project](https://junchao-cs.github.io/SolarWM-Web/) · [Paper](https://arxiv.org/abs/2609.02886)), releasing **[1.43M video clips](docs/solar_wm/data-access.md)**, the data pipeline, and training and inference code with [model weights](https://huggingface.co/collections/junchaoh-cs/solarwm) for **four video backbones spanning 5B–33B**.
+- **September 3, 2026:** We open-source **SolarWM** ([Project](https://junchao-cs.github.io/SolarWM-Web/v1/index.html) · [Paper](https://arxiv.org/abs/2609.02886)), releasing **[1.43M video clips](docs/solar_wm/data-access.md)**, the data pipeline, and training and inference code with [model weights](https://huggingface.co/collections/junchaoh-cs/solarwm) for **four video backbones spanning 5B–33B**.
 
 <a id="introduction"></a>
 
@@ -83,7 +103,8 @@ See [Install](#install) for setup, [Data](#data) for datasets, and
 
 We introduce **Solar**, an open framework for interactive world modeling and generative video rendering:
 
-- [**SolarWM**](https://junchao-cs.github.io/SolarWM-Web/): Open data and scalable training for **long-horizon, camera-controlled video world models**, backed by **1.43M clips (25 TB)** and an open data-processing pipeline. Supports four 5B–33B models across Wan2.2, LTX-2.5, and MiniMax-H3, with a shared training workflow and **real-time interaction with SolarWM-H3**.
+- [**SolarWM-Lite**](https://junchao-cs.github.io/SolarWM-Web/) generates camera-controlled video with stereo audio on MiniMax-H3 33B. It supports bidirectional generation of 158-frame clips and autoregressive generation with four sampling steps per chunk.
+- [**SolarWM**](https://junchao-cs.github.io/SolarWM-Web/v1/index.html): Open data and scalable training for **long-horizon, camera-controlled video world models**, backed by **1.43M clips (25 TB)** and an open data-processing pipeline. Supports four 5B–33B models across Wan2.2, LTX-2.5, and MiniMax-H3, with a shared training workflow and **real-time interaction with SolarWM-H3**.
 - [**SolarRenderer**](https://enderfga.cn/SolarRenderer): **Four-step, structure-conditioned video rendering** on MiniMax-H3, supporting bidirectional and block-causal generation from a structure video, an optional first frame, and a prompt. Trained on **136K clips from eight sources**, with released training data and generalization benchmarks.
 
 <a id="install"></a>
@@ -95,8 +116,9 @@ Each guide specifies the required Python, PyTorch, and CUDA versions.
 
 | Use case | Installation guide |
 | --- | --- |
-| SolarWM · Wan2.2, LTX-2.5, or MiniMax-H3 | [Runtime environments](docs/solar_wm/environments.md) |
+| SolarWM-Lite (MiniMax-H3) and SolarWM (Wan2.2, LTX-2.5, MiniMax-H3) | [Runtime environments](docs/solar_wm/environments.md) |
 | SolarRenderer · training and inference | [SolarRenderer setup](docs/solar_renderer/README.md#install) |
+| SolarWM-Lite H3 · realtime interaction | [Realtime deployment](deploy/solar_wm_audio/README.md) |
 | SolarWM-H3 · realtime interaction | [Realtime deployment](deploy/solar_wm/README.md) |
 
 Activate your environment, then install Solar from the repository root:
@@ -109,6 +131,16 @@ solar --help
 <a id="data"></a>
 
 ## 🗂️ Data
+
+### SolarWM-Lite-Data
+
+Video clips and preencoded H3 latents for SolarWM-Lite.
+
+- **[Event Data](https://huggingface.co/datasets/junchaoh-cs/SolarWM-Lite-Data/tree/main/recipes-h3/solarwm-audio-event-v1)** — Timed annotations for controlling what happens in a scene and when.
+- **[Memory Data](https://huggingface.co/datasets/junchaoh-cs/SolarWM-Lite-Data/tree/main/recipes-h3/solarwm-audio-memory-v1)** — Earlier views of the same scene for training the model to preserve visual details when revisiting a location.
+
+- **Download:** [ModelScope International](https://modelscope.ai/datasets/Junchao-cs/SolarWM-Lite-Data/files) · [ModelScope China](https://modelscope.cn/datasets/junchao2003/SolarWM-Lite-Data)
+- **Training recipes and split indexes:** [Hugging Face](https://huggingface.co/datasets/junchaoh-cs/SolarWM-Lite-Data)
 
 ### SolarWM-Data
 
@@ -136,6 +168,12 @@ first frames, and prompts, plus a **208-case generalization benchmark** and
 <a id="documentation"></a>
 
 ## 📚 Documentation
+
+### SolarWM-Lite
+
+- **Getting started:** [Model weights](docs/solar_wm_audio/README.md#download-the-model) · [Data](docs/solar_wm_audio/README.md#download-the-data) · [BID and 4-step AR inference](docs/solar_wm_audio/inference.md)
+- **Training:** [Training stages](docs/solar_wm_audio/README.md#training-stages) · [Event and Memory training](docs/solar_wm_audio/README.md#event-and-memory-training)
+- **Deployment:** [H3 realtime interaction](deploy/solar_wm_audio/)
 
 ### SolarWM: Open Data and Scalable Training for Long-Horizon Video World Models
 

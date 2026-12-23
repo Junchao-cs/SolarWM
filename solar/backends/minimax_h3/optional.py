@@ -149,6 +149,7 @@ def load_conditioners(
     video_vae: bool = True,
     audio_vae: bool = True,
     schedulers: bool = True,
+    audio_vae_dtype: str | None = None,
 ) -> H3RuntimeModules:
     """Load official Qwen, VisualVAE, AudioVAE, and scheduler components."""
 
@@ -194,7 +195,9 @@ def load_conditioners(
     if audio_vae:
         result.audio_vae = (
             AutoencoderKLMiniMaxH3Audio.from_pretrained(
-                str(root), subfolder="audio_vae", torch_dtype=dtype
+                str(root),
+                subfolder="audio_vae",
+                torch_dtype=dtype if audio_vae_dtype is None else torch_dtype(audio_vae_dtype),
             )
             .eval()
             .requires_grad_(False)

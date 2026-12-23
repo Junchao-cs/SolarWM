@@ -6,13 +6,38 @@ import torch
 from torch import Tensor
 
 
-def should_update_student(global_step: int, critic_updates_per_student: int) -> bool:
-    """Match the reference schedule: warm critic first, then update every N steps."""
+def student_update_count(
+    global_step: int,
+    critic_updates_per_student: int,
+    *,
+    critic_warmup_steps: int | None = None,
+) -> int:
+    """Completed student updates after global_step successful outer steps.
+
+    The first student update follows the critic-only warmup. Omitting the
+    warmup preserves the reference schedule's initial N critic updates.
+    """
     ratio = int(critic_updates_per_student)
     if ratio < 1:
         raise ValueError("train.critic_updates_per_student must be >= 1")
-    step = int(global_step)
-    return step > 0 and step % ratio == 0
+    warmup = ratio if critic_warmup_steps is None else int(critic_warmup_steps)
+    if warmup < 0:
+        raise ValueError("train.critic_warmup_steps must be >= 0")
+    return max(0, (int(global_step) - warmup + ratio - 1) // ratio)
+
+
+def should_update_student(
+    global_step: int,
+    critic_updates_per_student: int,
+    *,
+    critic_warmup_steps: int | None = None,
+) -> bool:
+    """Whether the next outer step updates the student, including on resume."""
+    return student_update_count(
+        global_step + 1, critic_updates_per_student, critic_warmup_steps=critic_warmup_steps
+    ) > student_update_count(
+        global_step, critic_updates_per_student, critic_warmup_steps=critic_warmup_steps
+    )
 
 
 def _expanded_mask(mask: Tensor | None, value: Tensor) -> Tensor | None:

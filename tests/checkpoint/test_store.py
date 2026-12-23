@@ -129,3 +129,25 @@ def test_verification_rejects_non_v2_schema(tmp_path: Path) -> None:
 def test_exact_resume_rejects_camera_transform_drift() -> None:
     with pytest.raises(CheckpointError, match="camera_translation_transform"):
         assert_resume_compatible(_contract(), _contract(camera_translation_transform="logd4"))
+
+
+def test_frozen_component_import_keeps_full_resume_strict(tmp_path: Path) -> None:
+    target = tmp_path / "step"
+    with CheckpointTransaction(target) as tx:
+        (tx.path / "ema.pt").write_bytes(b"ema")
+        (tx.path / "optimizer.pt").write_bytes(b"optimizer")
+        original = tx.commit(
+            step=4,
+            contract=_contract(stage="stage1", causal_mode="teacher_forcing"),
+            required_components=("ema.pt", "optimizer.pt"),
+            metadata={},
+        )
+    (target / "optimizer.pt").unlink()
+    partial = store.verify_checkpoint_component(target, "ema.pt")
+    assert partial.manifest_digest == original.manifest_digest
+    assert [f.path for f in partial.files] == ["ema.pt"]
+    with pytest.raises(CheckpointError, match=r"optimizer\.pt"):
+        verify_checkpoint(target)
+    (target / "ema.pt").write_bytes(b"truncated")
+    with pytest.raises(CheckpointError, match="size differs"):
+        store.verify_checkpoint_component(target, "ema.pt")

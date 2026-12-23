@@ -108,6 +108,6 @@ validation:
   balance_by_dataset: true
 checkpoint:
   resume_from: /path/to/SolarWM-models/SolarWM-h3-33B-tf-stage1-158f
-  weight_source: ema
+  weight_source: ema/live
 runtime:
   output_dir: outputs/minimax-h3-infer-stage1-158f-sp2

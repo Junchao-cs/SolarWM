@@ -10,8 +10,9 @@ from typing import Any
 from solar.training import JsonlEventSink, StepPolicy
 from solar.training.sgf import compute_sgf_kl_gradient, sgf_student_loss, should_update_student
 
+from .audio import audio_enabled
 from .distributed import get_sp_size, sync_lora_gradients
-from .runtime import H3TrainingRuntime, _base_model_load_receipt
+from .runtime import H3TrainingRuntime, _base_model_load_receipt, _collective_call
 from .sgf import h3_sgf_critic_loss
 from .sgf_rollout import h3_sgf_replay
 from .stage2 import H3SGFCore
@@ -54,6 +55,9 @@ def _critic_saved_attention_blocks() -> int:
 
 class H3SGFTrainingRuntime(H3TrainingRuntime):
     def __init__(self, config: Any) -> None:
+        self.critic_warmup_done = False
+        self.critic_warmup_end = 0
+        self.critic_warmup_history: list[list[float]] = []
         super().__init__(config, defer_resume=True)
         self.initialization = {"student": self._weights_id}
         torch = self.torch
@@ -82,17 +86,71 @@ class H3SGFTrainingRuntime(H3TrainingRuntime):
             "scheduler": scheduler,
         }
         self.model.eval()
+        resume = str(self.checkpoint_cfg.get("resume_from") or "")
+        if not resume and "ema" in (self.checkpoint_cfg.get("initialization") or {}):
+            self._initialize_ema_from_weights()
         self.contract = replace(
             self.contract,
             extras={**self.contract.extras, "initialization": dict(self.initialization)},
         )
-        resume = str(self.checkpoint_cfg.get("resume_from") or "")
         if resume:
             self.load_checkpoint(resume)
+        elif int(self.checkpoint_cfg["ema"]["start_step"]) == 0 and self.ema is None:
+            from .ema import H3ShardedEMA
+
+            self.ema = H3ShardedEMA(
+                self.model, decay=float(self.checkpoint_cfg["ema"]["decay"]), device=self.device
+            )
         self._check_ema_boundary()
 
-    def _make_core(self) -> H3SGFCore:
+    def _make_core(self) -> Any:
+        if audio_enabled(self.config):
+            from .stage2_audio import H3JointSGFCore
+
+            return H3JointSGFCore(
+                self.model,
+                self.silence,
+                self.device,
+                self.train_cfg,
+                camera_translation_transform=self.config["model"]["camera_translation_transform"],
+            )
         return H3SGFCore(self.model, self.silence, self.device)
+
+    def _initialize_adapter(self) -> None:
+        if audio_enabled(self.config):
+            from .stage2_audio_weights import load_joint_sgf_weights
+
+            self._weights_id = load_joint_sgf_weights(
+                config=self.config, role="student", lora=self.lora
+            )
+        else:
+            super()._initialize_adapter()
+
+    def _initialize_ema_from_weights(self) -> None:
+        from .ema import H3ShardedEMA
+        from .stage2_audio_weights import load_joint_sgf_weights
+        from .weights import load_initial_weights
+
+        backup = {
+            key: param.detach().clone() for key, param in self.lora.parameter_by_key.items()
+        }
+        try:
+            if audio_enabled(self.config):
+                identity = load_joint_sgf_weights(config=self.config, role="ema", lora=self.lora)
+            else:
+                identity = load_initial_weights(
+                    self.checkpoint_cfg["initialization"]["ema"], self.lora
+                )
+            self.ema = H3ShardedEMA(
+                self.model, decay=float(self.checkpoint_cfg["ema"]["decay"]), device=self.device
+            )
+        finally:
+            with self.torch.no_grad():
+                for key, param in self.lora.parameter_by_key.items():
+                    param.copy_(backup[key])
+        self.initialization["ema"] = identity
+        if self.is_main:
+            print(f"[h3-sgf-init] ema={identity}", flush=True)
 
     def _build_score_role(self, *, trainable: bool) -> tuple[Any, Any]:
         from .fsdp import wrap_h3_fsdp
@@ -110,6 +168,22 @@ class H3SGFTrainingRuntime(H3TrainingRuntime):
             self.model_cfg["adapter"],
             base_identity=_base_model_load_receipt(self.model_cfg, modules.transformer),
         )
+        if trainable and audio_enabled(self.config):
+            if self.model_cfg.get("critic_training_assistant") is not None:
+                from .assistant import attach_training_assistant
+
+                # Keep the frozen assistant active for both FM fitting and score queries.
+                # It belongs only to the critic and is never part of the task LoRA export.
+                self.critic_training_assistant = _collective_call(
+                    lambda: attach_training_assistant(
+                        model=model, config=self.config, key="critic_training_assistant"
+                    ),
+                    dist=self.dist,
+                    topology=self.topology,
+                    label="critic assistant attachment",
+                )
+            else:
+                self.critic_training_assistant = None
         model = wrap_h3_fsdp(
             model,
             local_rank=self.topology.local_rank,
@@ -123,10 +197,16 @@ class H3SGFTrainingRuntime(H3TrainingRuntime):
             saved_attention_blocks=_critic_saved_attention_blocks() if trainable else 0,
         )
         role = "critic" if trainable else "teacher"
-        identity = load_initial_weights(self.checkpoint_cfg["initialization"][role], lora)
+        if audio_enabled(self.config):
+            from .stage2_audio_weights import load_joint_sgf_weights
+
+            identity = load_joint_sgf_weights(config=self.config, role=role, lora=lora)
+        else:
+            identity = load_initial_weights(self.checkpoint_cfg["initialization"][role], lora)
         self.initialization[role] = identity
         if self.is_main:
-            print(f"[h3-sgf-init] {role}={identity}", flush=True)
+            assistant_on = trainable and self.model_cfg.get("critic_training_assistant") is not None
+            print(f"[h3-sgf-init] {role}={identity} frozen_assistant={assistant_on}", flush=True)
         if not trainable:
             model.requires_grad_(False)
         return model.eval(), lora
@@ -175,13 +255,17 @@ class H3SGFTrainingRuntime(H3TrainingRuntime):
                 flush=True,
             )
 
-    def _rollout(self, inputs: Any) -> Any:
+    def _rollout(self, inputs: Any, **kwargs: Any) -> Any:
         with _rollout_attention():
             return self.core.rollout(
-                inputs, progress=lambda chunk: self._phase(f"rollout_chunk={chunk}/10")
+                inputs, progress=lambda chunk: self._phase(f"rollout_chunk={chunk}/10"), **kwargs
             )
 
     def train_outer_step(self) -> dict[str, float]:
+        if audio_enabled(self.config):
+            from .stage2_audio_runtime import train_joint_sgf_step
+
+            return train_joint_sgf_step(self)
         torch, core = self.torch, self.core
         self._step_started = time.monotonic()
         critic = self.extra_roles["critic"]

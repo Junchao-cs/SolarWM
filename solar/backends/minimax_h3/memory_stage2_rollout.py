@@ -11,27 +11,54 @@ from .memory_retrieval import LatentMemoryBank, select_memory
 from .torch_flow import predict_clean_sample
 
 
-class Stage2MemoryForward:
-    def __init__(self, c2w, K, *, enabled=True):
+class OnlineMemory:
+    """One generated latent bank per sample, shared across the four denoising calls."""
+
+    def __init__(self, c2w, K, *, sink_latents=0, enabled=True):
         self.c2w = c2w
         self.K = K
         self.enabled = enabled
         self.bank = LatentMemoryBank()
-        self.layouts = {}
+        self.sink_latents = sink_latents
         self.selected = {}
         self.records = []
+
+    def select(self, j):
+        if j not in self.selected:
+            ids, scores = select_memory(self.c2w, self.K, j, sink_latents=self.sink_latents)
+            if not self.enabled:
+                ids = ids[:0]
+                scores = scores[:0]
+            self.selected[j] = (ids, scores)
+        return self.selected[j][0]
+
+    def commit(self, clean, j, cache):
+        selected, scores = self.selected[j]
+        self.bank.commit(clean, j)
+        self.records.append(
+            dict(
+                chunk=j,
+                query_pose_latent=5 * j + 4,
+                candidate_count=max(0, (j - 5) * 5 - self.sink_latents),
+                memory_latent_indices=selected.tolist(),
+                memory_scores=scores.tolist(),
+                history_chunks=list(range(max(0, j - 5), j)),
+                cached_chunks_per_layer=max(len(v) for v in cache.layers.values()),
+                latent_bank_bytes=sum(x.numel() * x.element_size() for x in self.bank.chunks),
+            )
+        )
+
+
+class Stage2MemoryForward(OnlineMemory):
+    def __init__(self, c2w, K, *, enabled=True):
+        super().__init__(c2w, K, enabled=enabled)
+        self.layouts = {}
 
     def __call__(
         self, student, inputs, noisy, timestep, *, chunk_index=0, cache=None, commit_cache=False
     ):
         j = chunk_index
-        if j not in self.selected:
-            ids, scores = select_memory(self.c2w, self.K, j)
-            if not self.enabled:
-                ids = ids[:0]
-                scores = scores[:0]
-            self.selected[j] = (ids, scores)
-        selected, scores = self.selected[j]
+        selected = self.select(j)
         bank = self.bank.gather(selected, noisy)
         n = bank.shape[2]
         if n not in self.layouts:
@@ -78,17 +105,5 @@ class Stage2MemoryForward:
             inputs.latent_width,
         )
         if commit_cache:
-            self.bank.commit(noisy, j)
-            self.records.append(
-                dict(
-                    chunk=j,
-                    query_pose_latent=5 * j + 4,
-                    candidate_count=max(0, j - 5) * 5,
-                    memory_latent_indices=selected.tolist(),
-                    memory_scores=scores.tolist(),
-                    history_chunks=list(range(max(0, j - 5), j)),
-                    cached_chunks_per_layer=max(len(v) for v in cache.layers.values()),
-                    latent_bank_bytes=sum(x.numel() * x.element_size() for x in self.bank.chunks),
-                )
-            )
+            self.commit(noisy, j, cache)
         return predict_clean_sample(noisy, velocity, timestep)

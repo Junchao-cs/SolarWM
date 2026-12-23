@@ -261,6 +261,8 @@ previews and FPS measurements. For videos longer than 960 frames, add
 
 ### Enable Memory
 
+#### Video-only Stage2
+
 Memory improves long-video consistency by retrieving previously generated
 frames. Download the [Memory LoRA](https://huggingface.co/junchaoh-cs/SolarWM-H3-33B/blob/main/SolarWM-h3-33B-memory-stage1-158f/README.md)
 into the same model root:
@@ -285,6 +287,48 @@ This adds the released LIVE Memory LoRA (step1050) on top of official Stage2
 EMA (step3900), with both LoRA scales set to 1. Keep `adapter.pt`,
 `checkpoint-manifest.json` and `COMPLETE.json` together. Retrieval and KV caching
 are enabled automatically; `--no-memory` disables Memory.
+
+#### Joint audio and video with online Memory
+
+For the AV model, set `H3_AV_STAGE2` to the four-step SGF student checkpoint
+directory and `H3_AV_MEMORY` to the Stage1 AV Memory checkpoint directory. Each
+directory needs its original `COMPLETE.json`, `checkpoint-manifest.json` and
+the chosen component (`ema.pt` for EMA or `adapter.pt` for LIVE). Use the same
+test plan and source files as in full-length inference above.
+
+Select the two weight sources independently at launch with
+`H3_AV_STAGE2_SOURCE` and `H3_AV_MEMORY_SOURCE`. Each accepts `ema` or `live`.
+The optional `inference.expected_step` and `inference.memory.expected_step`
+checks are unset in the template.
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m solar infer \
+  --config configs/solar_wm_audio/minimax_h3/infer-stage2-source-length-audio-memory-sp4.yaml \
+  --set model.checkpoint_path="$H3_BASE" \
+  --set checkpoint.resume_from="$H3_AV_STAGE2" \
+  --set checkpoint.weight_source="$H3_AV_STAGE2_SOURCE" \
+  --memory-lora "$H3_AV_MEMORY" \
+  --set inference.memory.weight_source="$H3_AV_MEMORY_SOURCE" \
+  --set inference.plan="$H3_TEST_PLAN" --set inference.dataset_root="$SOLAR_TEST_ROOT" \
+  --set inference.work_dir="$SOLAR_OUTPUT_ROOT/h3-av-conditions" \
+  --set runtime.output_dir="$SOLAR_OUTPUT_ROOT/h3-av-memory"
+```
+
+The sampler merges the Stage2 student into the original H3 base in FP32 and
+applies the Memory LoRA at unit scale, matching the validation weight swap.
+The frozen Stage1 parent used to train Memory is recorded for provenance only.
+Both adapters must use `linear_d32` and W6. Use `--no-memory` with a separate
+output directory for the plain Stage2 baseline.
+
+Each chunk runs four joint denoising steps followed by one clean KV commit.
+W6 covers the current chunk and five previous AV chunks. Sink3 keeps the
+first three video latents after chunk zero leaves W6. Training validation
+can read a fixed historical bank. Source-length inference instead ranks
+completed generated latents outside W6 and Sink3 by camera overlap. With
+zero-based chunk indices, chunks 0–5 have no candidates, chunk 6 can read
+latents 3 and 4, and chunk 7 onward retrieves five. Only video queries read
+Memory directly. Each case saves its selections in `<key>.memory.json`.
+Set `inference.memory.save_bank=true` to also save the generated latent bank.
 
 ## Optional preencoding
 

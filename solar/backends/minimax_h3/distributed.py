@@ -461,21 +461,25 @@ def _all_to_all_raw(input_: Any, scatter_dim: int, gather_dim: int) -> Any:
     raise RuntimeError(f"unsupported H3 all-to-all dimensions {scatter_dim}->{gather_dim}")
 
 
-def sequence_all_to_all(input_: Any, scatter_dim: int = 2, gather_dim: int = 1) -> Any:
+def sequence_all_to_all(
+    input_: Any, scatter_dim: int = 2, gather_dim: int = 1, *, exchange: Any = None
+) -> Any:
     if get_sp_size() == 1:
         return input_
     import torch
+
+    raw = _all_to_all_raw if exchange is None else exchange
 
     class _AllToAll(torch.autograd.Function):
         @staticmethod
         def forward(ctx: Any, value: Any) -> Any:
             ctx.scatter_dim = scatter_dim
             ctx.gather_dim = gather_dim
-            return _all_to_all_raw(value, scatter_dim, gather_dim)
+            return raw(value, scatter_dim, gather_dim)
 
         @staticmethod
         def backward(ctx: Any, gradient: Any) -> tuple[Any]:
-            return (_all_to_all_raw(gradient, ctx.gather_dim, ctx.scatter_dim),)
+            return (raw(gradient, ctx.gather_dim, ctx.scatter_dim),)
 
     return _AllToAll.apply(input_)
 

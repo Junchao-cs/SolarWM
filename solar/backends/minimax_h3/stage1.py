@@ -34,21 +34,32 @@ class H3Stage1Core(H3Stage0p5Core):
         device: Any,
         train: Any,
         validation_silence: Any = None,
+        *,
+        event_enabled: bool = False,
+        max_prior_clean_chunks: int = 5,
     ) -> None:
+        if type(max_prior_clean_chunks) is not int or max_prior_clean_chunks not in {5, 8}:
+            raise ValueError("Stage1 max_prior_clean_chunks must be 5 (W6) or 8 (W9)")
         super().__init__(model, silence_latents, device)
         self.train = train
         self.validation_silence = validation_silence
+        self.event_enabled = event_enabled
+        self.max_prior_clean_chunks = max_prior_clean_chunks
+        self.window_chunks = max_prior_clean_chunks + 1
+        self._event_layouts = OrderedDict()
         self._masks: OrderedDict[tuple[int, int, int], Any] = OrderedDict()
 
     def layout(self, tags: Any) -> Any:
-        key = tuple(tags.detach().cpu().tolist())
+        tag_tuple = tuple(tags.detach().cpu().tolist())
+        key = (tag_tuple, self.window_chunks)
         if key not in self._layouts:
             self._layouts[key] = build_stage1_layout(
-                key,
+                tag_tuple,
                 45,
                 48,
                 84,
                 self.silence.shape[-1],
+                window_chunks=self.window_chunks,
             ).to(self.device)
             while len(self._layouts) > 4:
                 self._layouts.pop(next(iter(self._layouts)))
@@ -85,6 +96,21 @@ class H3Stage1Core(H3Stage0p5Core):
         self._broadcast_logical_sample(tags, clean, anchor, prompt)
         clean = clean[:, :, :45].contiguous()
         layout = self.layout(tags)
+        event_hidden, event_kwargs, event_plan = None, {}, None
+        if self.event_enabled:
+            from .event_modules import event_model_inputs
+            from .event_video import event_video_layout
+
+            event_hidden, onset = event_model_inputs(batch=batch, device=self.device)
+            length = 0 if event_hidden is None else event_hidden.shape[1]
+            key = (tuple(tags.cpu().tolist()), length, onset)
+            if key not in self._event_layouts:
+                self._event_layouts[key] = event_video_layout(layout, length=length, onset=onset)
+                while len(self._event_layouts) > 8:
+                    self._event_layouts.popitem(last=False)
+            layout, event_plan, event_indices = self._event_layouts[key]
+            if event_hidden is not None:
+                event_kwargs = dict(event_hidden_states=event_hidden, event_indices=event_indices)
         views, intrinsics, frame_ids = self._camera(batch, layout)
         self._broadcast_logical_sample(views, intrinsics)
 
@@ -121,7 +147,7 @@ class H3Stage1Core(H3Stage0p5Core):
         sigma_r = apply_timestep_shift(pairs.r, 12.0)
         clean_rows, noise_rows = patchify_video(clean), patchify_video(noise)
         key = (layout.sequence_length, layout.rows_per_video_frame, layout.window_chunks)
-        if key not in self._masks:
+        if event_plan is None and key not in self._masks:
             if segments_enabled():
                 self._masks[key] = build_w6_plan(layout)
             else:
@@ -133,8 +159,9 @@ class H3Stage1Core(H3Stage0p5Core):
                 )
             while len(self._masks) > 4:
                 self._masks.popitem(last=False)
-        self._masks.move_to_end(key)
-        mask = self._masks[key]
+        if event_plan is None:
+            self._masks.move_to_end(key)
+        mask = event_plan if event_plan is not None else self._masks[key]
         reuse = None
         if prefix_reuse_enabled() and isinstance(mask, H3W6Plan):
             suffix_key = ("suffix", *key)
@@ -212,6 +239,7 @@ class H3Stage1Core(H3Stage0p5Core):
                 packed_sequence_parallel=self._sp_enabled(),
                 return_dict=False,
                 **layout.transformer_kwargs(),
+                **event_kwargs,
             )
             return prediction[:, layout.noisy_video_output_slice]
 
@@ -238,6 +266,16 @@ class H3Stage1Core(H3Stage0p5Core):
 
         if num_inference_steps != 4 or self.validation_silence is None:
             raise ValueError("H3 Stage1 validation needs NFE4 and the encoded 170-frame silence")
+        if self.event_enabled:
+            from .event_video import event_rollout_camera
+
+            batch = event_rollout_camera(batch)
         return generate_stage1(
-            self.model, batch, self.validation_silence, device=self.device, seed=noise_seed
+            self.model,
+            batch,
+            self.validation_silence,
+            device=self.device,
+            seed=noise_seed,
+            event_enabled=self.event_enabled,
+            max_prior_clean_chunks=self.max_prior_clean_chunks,
         )

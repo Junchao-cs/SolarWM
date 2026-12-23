@@ -128,20 +128,22 @@ def result_identity(
     condition: dict[str, Any],
     *,
     checkpoint_sha256: str,
-    silence_sha256: str,
+    silence_sha256: str | None = None,
     seed: int,
     memory_identity: dict[str, Any] | None = None,
+    audio_identity: dict[str, Any] | None = None,
 ) -> str:
     return hashlib.sha256(
         canonical_json(
             {
                 "schema": "solarwm.h3-source-result-inputs.v1",
                 **({"memory": memory_identity} if memory_identity is not None else {}),
+                **({"audio": audio_identity} if audio_identity is not None else {}),
                 "preparation_identity": condition["preparation_identity"],
                 "condition_sha256": condition["condition_sha256"],
                 "checkpoint_receipt_sha256": checkpoint_sha256,
                 "weight_source": args.weight_source,
-                "silence_sha256": silence_sha256,
+                **({"silence_sha256": silence_sha256} if audio_identity is None else {}),
                 "noise_seed": seed,
                 "fps_policy": args.fps_policy,
                 **(
@@ -173,6 +175,8 @@ def verify_completed_result(manifest: Path, *, expected_identity: str, save_late
         suffixes.pop(".compare.mp4")
     if save_latents:
         suffixes[".latents.safetensors"] = "latents_sha256"
+    if receipt.get("audio", {}).get("enabled", False):
+        suffixes[".wav"] = "audio_wav_sha256"
     if receipt.get("memory", {}).get("enabled", False):
         suffixes[".memory.json"] = "memory_trace_sha256"
         if receipt["memory"].get("save_bank", True):

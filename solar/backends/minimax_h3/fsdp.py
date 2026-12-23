@@ -140,6 +140,8 @@ def _attention_ops() -> frozenset:
     for name in ("_flash_attn_forward", "_flash_attn_varlen_forward"):
         if hasattr(flash, name):
             ops.add(getattr(flash, name).default)
+    if hasattr(torch.ops.solar_hopper, "forward"):
+        ops.add(torch.ops.solar_hopper.forward.default)
     return frozenset(ops)
 
 
@@ -153,6 +155,15 @@ def keep_attention(ctx: Any, op: Any, *args: Any, **kwargs: Any) -> CheckpointPo
 
 def block_checkpoint_wrapper(module: torch.nn.Module, *, save_attention: bool) -> torch.nn.Module:
     """A block recomputed in backward, optionally without running its attention again."""
+    offload = getattr(module, "_renderer_attention_offload", None)
+    if offload is not None:
+        from solar.renderer.attention_cache import contexts
+
+        return checkpoint_wrapper(
+            module,
+            checkpoint_impl=CheckpointImpl.NO_REENTRANT,
+            context_fn=functools.partial(contexts, offload=offload),
+        )
     if not save_attention:
         return checkpoint_wrapper(module, checkpoint_impl=CheckpointImpl.NO_REENTRANT)
     return checkpoint_wrapper(

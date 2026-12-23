@@ -147,14 +147,8 @@ bash "deploy/solar_wm/launch.sh" serve \
 the webpage enables **Start** when the scene is ready. Scene preparation uses
 the service's GPUs. Uploaded images and scene features are stored in `web-data/runtime/`.
 
-To try more compiler workers, set this before running `serve`:
-
-```bash
-export TORCHINDUCTOR_COMPILE_THREADS=4
-```
-
-Standard defaults to one compiler worker per GPU process. Setting this to `4`
-allows up to 32 compiler workers across eight GPUs.
+Standard compiles in each of the eight GPU processes without a separate
+compiler pool. This does not change the eight-GPU inference layout.
 
 **Later starts:** from the repository root, set the environment variables from
 step 2 and run `serve` with the same data directory to reuse prepared scenes and caches.

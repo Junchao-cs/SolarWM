@@ -140,7 +140,9 @@ class MemoryEngine(OriginalEngine):
 
     def generate(self):
         import torch
+        from solar.backends.minimax_h3 import memory_kv_attention
         from solar.backends.minimax_h3.torch_flow import scale_noise
+        from deploy.solar_wm.shared.runtime.legacy_prope import original_camera
         if self.failed or self.scopes is None:
             raise RuntimeError('healthy active memory session required')
         index = self.index
@@ -151,7 +153,8 @@ class MemoryEngine(OriginalEngine):
         torch.cuda.synchronize(self.device)
         started = time.perf_counter()
         try:
-            with torch.no_grad():
+            # Cover native growth as well as the compiled full-prefix fill.
+            with torch.no_grad(), original_camera(memory_kv_attention):
                 for ordinal, timestep in enumerate(self.schedule.timesteps):
                     x0 = self.memory_forward(self.model, self.inputs, current, timestep, chunk_index=index, cache=self.cache)
                     if not bool(torch.isfinite(x0).all()):

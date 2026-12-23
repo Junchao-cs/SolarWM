@@ -46,7 +46,11 @@ def h3_encoder_contract(
     *,
     encoder_identity: str = "official-minimax-h3",
     silence_artifact_profile: Mapping[str, Any] | None = None,
+    audio_enabled: bool = False,
+    audio_vae: Mapping[str, Any] | None = None,
 ) -> EncoderContract:
+    from .audio import CAMERA_AUDIO_VERSION, audio_profile
+
     geometry = STABLE_STAGE0P5_GEOMETRY
     extras = {
         "encoder_identity": encoder_identity,
@@ -56,6 +60,7 @@ def h3_encoder_contract(
         "video_vae_normalization": "config.latents_mean_std",
         "source_fps_policy": "audit_only",
         "frame_sampling": "exact_contiguous",
+        **({"audio": audio_profile(), "audio_vae": audio_vae} if audio_enabled else {}),
     }
     if silence_artifact_profile is not None:
         silence_profile = json.loads(json.dumps(dict(silence_artifact_profile), sort_keys=True))
@@ -65,7 +70,7 @@ def h3_encoder_contract(
     return EncoderContract(
         schema="solarwm.encoder.v1",
         family="minimax_h3",
-        format_version=H3_PREENCODE_VERSION,
+        format_version=CAMERA_AUDIO_VERSION if audio_enabled else H3_PREENCODE_VERSION,
         pixel_frames=geometry.pixel_frames,
         latent_frames=geometry.encoded_latents,
         height=geometry.height,
@@ -79,6 +84,15 @@ def h3_encoder_contract(
             TensorSpec("source_frame_indices", (158,), "int64"),
             TensorSpec("camera_c2w", (158, 4, 4), "float32"),
             TensorSpec("camera_K", (158, 3, 3), "float32"),
+            *(
+                (
+                    TensorSpec("has_audio", (1,), "bool"),
+                    TensorSpec("audio_latents", (2, 32, 263), "bfloat16"),
+                    TensorSpec("audio_valid_fraction", (263,), "float32"),
+                )
+                if audio_enabled
+                else ()
+            ),
         ),
         extras=extras,
     )
@@ -195,6 +209,11 @@ class H3ArtifactBatch:
     text_prompt_tags: Any = None
     visual_observations: tuple[H3VisualObservation, ...] | None = None
     known_degrees: Any = None
+    has_audio: bool = False
+    audio_latents: Any = None
+    audio_valid_fraction: Any = None
+    event: Any = None
+    memory: Any = None
 
 
 @dataclass
@@ -430,12 +449,22 @@ def _member_for(row: Any) -> str:
     raise DataContractError(f"H3 index row {row.sample_id!r} lacks a tensor member")
 
 
-def align_h3_camera(tensors: Mapping[str, Any], *, audit_latents: int = 47) -> tuple[Any, Any]:
+def align_h3_camera(
+    tensors: Mapping[str, Any],
+    *,
+    audit_latents: int = 47,
+    max_relative_translation: float = 20.0,
+    max_camera_absolute_value: float = 20.0,
+) -> tuple[Any, Any]:
     """Validate and convert encoded absolute cameras to H3 model rows."""
     import torch
 
     if audit_latents not in {45, 47}:
         raise DataContractError("H3 camera audit must cover 45 Stage1 or 47 physical latents")
+    max_rel = float(max_relative_translation)
+    max_abs = float(max_camera_absolute_value)
+    if not np.isfinite(max_rel) or max_rel <= 0.0 or not np.isfinite(max_abs) or max_abs <= 0.0:
+        raise DataContractError("H3 camera magnitude guards must be finite and positive")
 
     def invert_se3_torch(matrices: Any) -> Any:
         rotation = matrices[..., :3, :3]
@@ -469,7 +498,7 @@ def align_h3_camera(tensors: Mapping[str, Any], *, audit_latents: int = 47) -> t
         if not bool(torch.isfinite(views).all()) or not bool(torch.isfinite(intrinsics).all()):
             raise DataContractError("token camera artifact contains non-finite values")
         validate_normalized_intrinsics(intrinsics.cpu().numpy())
-        if float(views[: audit_latents * 1008].abs().max().item()) > 20.0:
+        if float(views[: audit_latents * 1008].abs().max().item()) > max_abs:
             raise H3CameraFilterError("token camera artifact exceeds the magnitude guard")
         return views, intrinsics
     if "camera_c2w" not in tensors or "camera_K" not in tensors:
@@ -498,13 +527,19 @@ def align_h3_camera(tensors: Mapping[str, Any], *, audit_latents: int = 47) -> t
     relative_c2w[0] = torch.eye(4, dtype=relative_c2w.dtype)
     views = invert_se3_torch(relative_c2w).contiguous()
     translation = torch.linalg.vector_norm(views[:audit_latents, :3, 3], dim=-1)
-    if float(translation.max()) > 20.0 or float(views[:audit_latents].abs().max()) > 20.0:
+    if float(translation.max()) > max_rel or float(views[:audit_latents].abs().max()) > max_abs:
         raise H3CameraFilterError("H3 camera exceeds the magnitude guards")
     return views, K.contiguous()
 
 
 class H3PreencodedStream:
     """Deterministic logical-DP stream over H3 WDS artifacts."""
+
+    audio_enabled: bool = False
+    event_enabled: bool = False
+    memory_enabled: bool = False
+    max_relative_translation: float = 20.0
+    max_camera_absolute_value: float = 20.0
 
     def __init__(
         self,
@@ -525,8 +560,25 @@ class H3PreencodedStream:
         fixed_validation_noise_seed: int = 0,
         fixed_validation_sample_ids: Sequence[str] | None = None,
         camera_audit_latents: int = 47,
+        max_relative_translation: float = 20.0,
+        max_camera_absolute_value: float = 20.0,
+        audio_enabled: bool = False,
+        event_enabled: bool = False,
+        memory_enabled: bool = False,
     ) -> None:
+        self.audio_enabled = bool(audio_enabled)
+        self.event_enabled = bool(event_enabled)
+        self.memory_enabled = bool(memory_enabled)
         self.camera_audit_latents = int(camera_audit_latents)
+        self.max_relative_translation = float(max_relative_translation)
+        self.max_camera_absolute_value = float(max_camera_absolute_value)
+        if (
+            not np.isfinite(self.max_relative_translation)
+            or self.max_relative_translation <= 0.0
+            or not np.isfinite(self.max_camera_absolute_value)
+            or self.max_camera_absolute_value <= 0.0
+        ):
+            raise DataContractError("H3 camera magnitude guards must be finite and positive")
         rows = read_index(index)
         normalized: list[IndexRow] = []
         for row in rows:
@@ -622,16 +674,17 @@ class H3PreencodedStream:
             partition_mode="global_occurrence" if self.fixed_validation else "node_shard",
         )
         self.encoder_contract, self.encoder_profile = read_encoder_contract(encoder_contract_path)
+        if self.audio_enabled:
+            from .audio import require_audio_profile
+
+            require_audio_profile(self.encoder_profile)
         resolver = resolver_from_config(root, cache_dir=cache_dir, max_gib=cache_max_gib)
         self.shards = TarShardReader(resolver, max_open=4)
-        self.plan = H3PlanMultiplexer(
-            self.rows,
-            self.sampling,
-            topology,
-            num_workers=int(num_workers),
-            state_schema="solarwm.minimax-h3-reader.v3",
-        )
-        self.identity = self.plan.workers[0].identity
+        self._initialize_plan(num_workers=int(num_workers))
+        if self.event_enabled:
+            from .event_artifacts import event_index_identity
+
+            self.event_identity = event_index_identity(rows=self.rows)
         self._prefetch_depth = shard_prefetch_depth({"gcs_prefetch_shards": gcs_prefetch_shards})
         self._shard_prefetcher = (
             ShardPrefetcher(self.rows, resolver, max_workers=min(4, self._prefetch_depth))
@@ -641,6 +694,16 @@ class H3PreencodedStream:
             and int(topology.sp_rank) == 0
             else None
         )
+
+    def _initialize_plan(self, *, num_workers: int) -> None:
+        self.plan = H3PlanMultiplexer(
+            self.rows,
+            self.sampling,
+            self.topology,
+            num_workers=num_workers,
+            state_schema="solarwm.minimax-h3-reader.v3",
+        )
+        self.identity = self.plan.workers[0].identity
 
     @property
     def epoch(self) -> int:
@@ -659,11 +722,16 @@ class H3PreencodedStream:
         return self.plan.current_plan_fingerprint
 
     def state_dict(self) -> dict[str, Any]:
-        return self.plan.state_dict(
+        state = self.plan.state_dict(
             encoder_profile=self.encoder_profile,
         )
+        if self.event_enabled:
+            state["event_index_identity"] = self.event_identity
+        return state
 
     def load_state_dict(self, values: Mapping[str, Any]) -> None:
+        if self.event_enabled and values.get("event_index_identity") != self.event_identity:
+            raise DataContractError("Event index identity differs from the saved reader")
         self.plan.load_state_dict(
             values,
             encoder_profile=self.encoder_profile,
@@ -733,6 +801,26 @@ class H3PreencodedStream:
         if row_profile is not None and row_profile != self.encoder_profile:
             raise DataContractError(f"H3 sample {row.sample_id!r} encoder profile differs")
         payload = self.shards.read(row, _member_for(row))
+        video_only_audio_mix = (
+            self.audio_enabled and not self.event_enabled and row.values.get("has_audio") is False
+        )
+        if video_only_audio_mix:
+            expected_sha256 = row.values.get("tensor_sha256")
+            if (
+                not isinstance(expected_sha256, str)
+                or hashlib.sha256(payload).hexdigest() != expected_sha256.strip().lower()
+            ):
+                raise DataContractError(
+                    "video-only sample member differs from its index tensor_sha256"
+                )
+        elif self.audio_enabled or self.event_enabled:
+            from solar.config.loader import canonical_json
+
+            contract_digest = hashlib.blake2s(canonical_json(self.encoder_profile)).hexdigest()
+            if row.values.get("encoder_contract_digest") != contract_digest:
+                raise DataContractError("audio sample encoder identity differs from its corpus")
+            if row.values.get("tensor_digest") != hashlib.blake2s(payload).hexdigest():
+                raise DataContractError("audio sample member differs from its index digest")
         try:
             import torch
             from safetensors.torch import load
@@ -784,7 +872,12 @@ class H3PreencodedStream:
             raise DataContractError("H3 source indices must be 158 exact contiguous frames")
         if tuple(int(value) for value in indices.tolist()) != tuple(plan.source_frame_indices):
             raise DataContractError("H3 tensor source indices differ from the sample plan")
-        views, K = align_h3_camera(tensors, audit_latents=self.camera_audit_latents)
+        views, K = align_h3_camera(
+            tensors,
+            audit_latents=self.camera_audit_latents,
+            max_relative_translation=self.max_relative_translation,
+            max_camera_absolute_value=self.max_camera_absolute_value,
+        )
         metadata = row.values.get("metadata", {})
         source_fps = row.values.get("fps")
         if source_fps is None and isinstance(metadata, Mapping):
@@ -793,6 +886,38 @@ class H3PreencodedStream:
             source_fps = float(source_fps)
             if not np.isfinite(source_fps) or source_fps <= 0:
                 raise DataContractError("H3 source FPS must be positive when present")
+        has_audio, audio, valid = False, None, None
+        if video_only_audio_mix:
+            audio_keys = {"has_audio", "audio_latents", "audio_valid_fraction"} & set(tensors)
+            if audio_keys:
+                raise DataContractError(
+                    "video-only mixed sample unexpectedly carries audio tensors: "
+                    f"{sorted(audio_keys)}"
+                )
+        elif self.audio_enabled:
+            from .audio import read_audio_tensors
+
+            if set(tensors) != {spec["name"] for spec in self.encoder_profile["tensors"]}:
+                raise DataContractError("audio member fields differ from encoder contract")
+            if source_fps != 24.0:
+                raise DataContractError("H3 audio requires native 24-fps samples")
+            has_audio, audio, valid = read_audio_tensors(tensors)
+        event = None
+        if self.event_enabled:
+            from .event_artifacts import read_event
+
+            event = read_event(row=row, shards=self.shards, tensors=tensors)
+        memory = None
+        if self.memory_enabled:
+            from .memory_data import read_memory
+
+            memory = read_memory(
+                row=row,
+                shards=self.shards,
+                tensors=tensors,
+                max_relative_translation=self.max_relative_translation,
+                max_camera_absolute_value=self.max_camera_absolute_value,
+            )
         return H3ArtifactBatch(
             sample_id=row.sample_id,
             start_frame=plan.start_frame,
@@ -807,7 +932,12 @@ class H3PreencodedStream:
             source_fps=source_fps,
             validation_slot=None,
             validation_noise_seed=None,
-            dataset_source=row.sample_id.split("/")[0],
+            dataset_source=str(row.values.get("dataset") or row.sample_id.split("/")[0]),
+            has_audio=has_audio,
+            audio_latents=audio,
+            audio_valid_fraction=valid,
+            event=event,
+            memory=memory,
         )
 
 

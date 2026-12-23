@@ -198,7 +198,7 @@ def w6_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, pl
     return _W6Attention.apply(query, key, value, plan)
 
 
-# --------------------------------------------------------------------------- prefix reuse
+# prefix reuse
 #
 # In the W6 document the condition, audio and clean rows never attend to noisy rows,
 # so within one AnyFlow step their keys/values at every layer are the same in all four

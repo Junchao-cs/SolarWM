@@ -1,13 +1,13 @@
 {
   "digests": {
-    "model": "1c066d03b8cdffe0ba92e2823670bdc01f15b382ec70f86c7fc4cf5e5a53d545",
+    "model": "0b3531478c72e12239d6a8ad50d98cc13d862f4e1ceacfb829b3e3b2e3bb43e1",
     "flash_attention": "e8da8127f7ebf5c5aeb7f35b316ff96394a70553378f125717ea174af912db13",
     "layout": "6c022b019850db0a57a9c72d7ea7a91f29db2b394cd73f63a7f9561d5bb13a5d",
     "torch_layout": "6f5e196caa16c0be85db2153f7d4a86d64c6e8e1b09d2b728714a28e7bc7e030",
     "sgf_rollout": "ff17683af6ee3fb0c75c240d7aa4249a5e1cc44e230836c685f8856c76989ebe",
-    "sgf_attention": "eb35204f20231e1c50f52a63f9fb363b6fbb4e2449bc18ef020c35ad616b3885",
+    "sgf_attention": "b80c0b002e772f43d6de342c37c6949b3e774493c791e60ff511a45dae3d73e1",
     "torch_flow": "ffce163c7bdabe1b2c05f6c386b0cabd80e11d02f7e068edfcc864ed4a24c2af",
-    "distributed": "bb25a678e29a0b2f58b2a1809dfeb5a0db0c39cd554fa354651c13c0ecd5217e",
+    "distributed": "f3b37ef55e5c07c8b306d33f44c77b93024f1504c03423e9094a48e376f9c123",
     "canonical_all_gather": "3fd1787eee157468407412a30d34255ff4a8fac22650ded876d10b893603d695",
     "first_norm": "8958d61ab1637489a82fbd1918d84d6fbc53e936555999a9c9ee0acf38180a6e",
     "refresh_norm": "b9ec2ef86a81954eb56d40a939a95ba63c6342dd6dc16ed89193666f409bfbfa",

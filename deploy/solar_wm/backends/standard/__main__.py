@@ -1,6 +1,7 @@
 """Run from the public checkout; no experiment code on PYTHONPATH."""
 import argparse
 import json
+import os
 from pathlib import Path
 
 
@@ -18,6 +19,9 @@ def main():
         parser.error("--serve-after-smoke applies to smoke only")
     if args.chunks < 6:
         parser.error("smoke must cover at least six chunks including steady refresh")
+    # install() can import torch via FlashAttention. Set this before any pool
+    # can be created: a forked compiler can hang while peers wait at binding.
+    os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
     from .runtime.configuration import load_config, load_scenes
     config = load_config(args.config)
     from deploy.solar_wm.shared.runtime.dependencies import install

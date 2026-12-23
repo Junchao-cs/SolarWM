@@ -28,9 +28,19 @@ from .source_length_cache import (
 )
 
 
+def _audio_enabled(args) -> bool:
+    from .audio import inference_audio_enabled
+
+    explicit = getattr(args, "audio_enabled", None)
+    if explicit is not None:
+        return bool(explicit)
+    return inference_audio_enabled(args.config)
+
+
 def selected_rows(args):
     from solar.data.index import validate_relative_key
 
+    audio_on = _audio_enabled(args)
     rows = json.loads(Path(args.plan).read_text())
     if not isinstance(rows, list) or not rows:
         raise ValueError("Full-length inference plan must be a nonempty JSON row array")
@@ -50,7 +60,9 @@ def selected_rows(args):
         ):
             raise ValueError("Videos longer than 960 frames require inference.stream_decode=true")
         full_length_geometry(int(row["num_frames"]))
-        exported_fps(float(row["fps"]), args.fps_policy)
+        fps = exported_fps(float(row["fps"]), args.fps_policy)
+        if audio_on and abs(fps - 24.0) > 0.02:
+            raise ValueError("H3 joint audio uses a 24-fps clock; set inference.fps_policy=h3")
     return rows
 
 
@@ -275,18 +287,31 @@ def decode_write(vae, generated, geometry, output, fps, device, *, streaming=Fal
     return dict(sampled_frames=story_indices, mean_pixel_value=luminance)
 
 
-def generate(args):
+def generate(args) -> int:
     import torch
     import torch.distributed as dist
     from safetensors.torch import load_file
 
+    from solar.inference.audio import _ffmpeg_executable, encode_wav, mux_audio_file
+
     from .artifacts import load_silence_latents
+    from .audio import (
+        AUDIO_PROFILE,
+        AUDIO_RATE,
+        audio_vae_identity,
+        audio_window_for_frames,
+        decode_audio,
+    )
     from .distributed import broadcast_sp_tensor as broadcast_sequence_parallel_tensor
     from .layout import patchify_video
     from .lora import inject_h3_lora
     from .optional import load_conditioners, load_transformer
     from .runtime import _base_model_load_receipt
     from .sgf_rollout import H3SGFInputs, h3_sgf_rollout
+    from .speedup import activate_speedup_modules
+    from .stage1_audio import JointInputs
+    from .stage2_audio import H3JointSGFCore
+    from .stage_scope import set_stage
     from .torch_flow import sample_shifted_timestep, scale_noise
     from .weights import load_initial_weights
 
@@ -297,47 +322,100 @@ def generate(args):
         raise ValueError("Full test-set worker requires exactly one sequence-parallel group")
     device = torch.device("cuda", local)
     cfg = args.config
+    audio_on = _audio_enabled(args)
+    cuda_mod = getattr(torch, "cuda", None)
+    if callable(getattr(cuda_mod, "is_available", None)) and cuda_mod.is_available():
+        activate_speedup_modules(cfg)
+    set_stage("stage2")
     torch.manual_seed(42)
     modules = load_transformer(cfg["model"], device=device)
     base = _base_model_load_receipt(cfg["model"], modules.transformer)
     model, lora = inject_h3_lora(modules.transformer, cfg["model"]["adapter"], base_identity=base)
-    weights_id = load_initial_weights(
-        dict(path=args.checkpoint, stage="stage2", weight_source=args.weight_source), lora
+    weight_spec = dict(path=args.checkpoint, stage="stage2", weight_source=args.weight_source)
+    av_train = cfg["train"] if audio_on else {}
+    window_settings = {
+        "student_sink_video_latents": av_train.get("student_sink_video_latents", 0),
+        "local_window_camera": av_train.get("local_window_camera", False),
+    }
+    if audio_on:
+        weight_spec.update(require_audio=True, **window_settings)
+    transform = cfg["model"]["camera_translation_transform"] if audio_on else "logd4"
+    init_kwargs = (
+        {"expected_camera_translation_transform": transform} if transform != "logd4" else {}
     )
-    step = int(weights_id.rsplit("step=", 1)[1])
-    if step != args.expected_step:
-        raise ValueError(f"Expected checkpoint step {args.expected_step}, found {step}")
-    memory_identity = None
     memory_profile = cfg["inference"].get("memory") or {}
-    if memory_profile.get("enabled", False):
+    memory_identity = None
+    if audio_on and memory_profile.get("enabled", False):
+        from .memory_audio_weights import load_audio_memory
+
+        weights_id, memory_identity = load_audio_memory(cfg, lora)
+    else:
+        weights_id = load_initial_weights(weight_spec, lora, **init_kwargs)
+    step = int(weights_id.rsplit("step=", 1)[1])
+    if step <= 0:
+        raise ValueError("Stage2 checkpoint must have a positive step")
+    if args.expected_step is not None and step != args.expected_step:
+        raise ValueError(f"Expected checkpoint step {args.expected_step}, found {step}")
+    if not audio_on and memory_profile.get("enabled", False):
         from .memory_inference import attach_memory
 
         model, memory_identity = attach_memory(model, lora, memory_profile)
+    if memory_identity is not None:
         identities = [None] * world
         dist.all_gather_object(identities, memory_identity)
         if any(item != memory_identity for item in identities):
             raise ValueError("Ranks loaded different Memory weights or parent LoRA")
     model.eval().requires_grad_(False)
-    silence, _ = load_silence_latents(args.silence, pixel_frames=158)
-    silence = (
-        silence.to(device).float().unsqueeze(0).permute(0, 1, 3, 2).reshape(1, -1, 32).contiguous()
-    )
-    vae = (
+    if audio_on:
+        silence = None
+        silence_sha256 = None
+        core_cls, inputs_cls = H3JointSGFCore, JointInputs
+        if memory_identity is not None:
+            from .stage2_conditions import H3ConditionedSGFCore, OnlineMemoryInputs
+
+            core_cls, inputs_cls = H3ConditionedSGFCore, OnlineMemoryInputs
+        joint_core = core_cls(model, None, device, av_train, camera_translation_transform=transform)
+        audio_identity = {
+            "enabled": True,
+            "profile": AUDIO_PROFILE,
+            "audio_vae": audio_vae_identity(cfg["model"]),
+            **window_settings,
+        }
+    else:
+        silence, _ = load_silence_latents(args.silence, pixel_frames=158)
+        silence = (
+            silence.to(device)
+            .float()
+            .unsqueeze(0)
+            .permute(0, 1, 3, 2)
+            .reshape(1, -1, 32)
+            .contiguous()
+        )
+        silence_sha256 = sha(Path(args.silence))
+        joint_core = None
+        audio_identity = None
+    conditioners = (
         load_conditioners(
-            cfg["model"], device=device, qwen=False, audio_vae=False, schedulers=False
-        ).video_vae
+            cfg["model"],
+            device=device,
+            qwen=False,
+            audio_vae=audio_on,
+            **({"audio_vae_dtype": "float32"} if audio_on else {}),
+            schedulers=False,
+        )
         if rank == 0
         else None
     )
+    vae = conditioners.video_vae if conditioners is not None else None
+    audio_vae = conditioners.audio_vae if conditioners is not None else None
     if vae is not None:
         vae.set_attention_backend("native")
     print(
         f"MODEL_READY rank={rank} weight_source={args.weight_source} step={step} sp={world}"
-        f" memory_gib={torch.cuda.memory_allocated() / 2**30:.2f}",
+        f" audio={int(audio_on)} memory_gib={torch.cuda.memory_allocated() / 2**30:.2f}",
         flush=True,
     )
     checkpoint_receipt_sha256 = sha(Path(args.checkpoint) / "COMPLETE.json")
-    silence_sha256 = sha(Path(args.silence))
     root = Path(args.output_dir)
     root.mkdir(parents=True, exist_ok=True)
     try:
@@ -358,6 +436,7 @@ def generate(args):
                 silence_sha256=silence_sha256,
                 seed=noise_seed,
                 memory_identity=memory_identity,
+                audio_identity=audio_identity,
             )
             if manifest.is_file():
                 verify_completed_result(
@@ -394,6 +473,7 @@ def generate(args):
                 prompt_embeds=prompt, text_token_tags=tags, anchor_latents=anchor
             )
             geometry = full_length_geometry(int(row["num_frames"]))
+            streaming = bool(cfg["inference"].get("stream_decode", False))
             rng = torch.Generator(device=device).manual_seed(noise_seed)
 
             def random_like(value, *, rng=rng):
@@ -403,82 +483,117 @@ def generate(args):
 
             anchor = condition.anchor_latents.to(device).float()
             anchor = scale_noise(anchor, random_like(anchor), 0.999)
-            audio_t = sample_shifted_timestep(1, 3.0, device, torch.float32, generator=rng).reshape(
-                ()
-            )
-            broadcast_sequence_parallel_tensor(audio_t)
-            audio = scale_noise(silence, random_like(silence), audio_t)
             memory_forward = None
             camera_K = values["K"]
             if memory_identity is not None:
                 import numpy as np
 
                 from .camera import wan_fixed_intrinsics_like
-                from .memory_stage2_rollout import Stage2MemoryForward
+                from .memory_stage2_rollout import OnlineMemory, Stage2MemoryForward
 
-                # Retrieve from completed generated history once per chunk; retrieval
-                # and PRoPE both use H3's fixed focal, in first-camera coordinates.
                 fixed_K = wan_fixed_intrinsics_like(camera_K.numpy()).copy()
                 camera_K = torch.from_numpy(fixed_K)
                 poses = np.linalg.inv(values["viewmats"].numpy().astype(np.float64))
-                memory_forward = Stage2MemoryForward(poses, fixed_K)
+                if audio_on:
+                    memory_forward = OnlineMemory(
+                        poses, fixed_K, sink_latents=joint_core.student_sink_video_latents
+                    )
+                else:
+                    memory_forward = Stage2MemoryForward(poses, fixed_K)
             views, intrinsics = (
                 values["viewmats"].unsqueeze(0).to(device),
                 camera_K.unsqueeze(0).to(device),
             )
             views = torch.cat((views[:, :1], views), 1)
             intrinsics = torch.cat((intrinsics[:, :1], intrinsics), 1)
-            inputs = H3SGFInputs(
-                condition.prompt_embeds.to(device).bfloat16(),
-                condition.text_token_tags.to(device),
-                patchify_video(anchor),
-                audio,
-                audio_t,
-                views,
-                intrinsics,
-                48,
-                84,
-                0.999,
-                world > 1,
-            )
-            noise = random_like(torch.empty(1, 24, geometry.rollout_latents, 48, 84, device=device))
-            dist.barrier()
-            torch.cuda.synchronize()
-            generation_start = time.perf_counter()
 
-            def progress(chunk, *, row=row, geometry=geometry, generation_start=generation_start):
-                if rank == 0:
-                    torch.cuda.synchronize()
-                    print(
-                        f"CHUNK key={row['key']} chunk={chunk}/{geometry.rollout_latents // 5}"
-                        f" seconds={time.perf_counter() - generation_start:.3f}",
-                        flush=True,
-                    )
+            rollout = joint_rollout = inputs = joint_inputs = noise = audio = None
+            video_latents = rollout_audio = audio_rows = None
+            decode_audio_steps = 0
 
-            rollout = h3_sgf_rollout(
-                student=model,
-                inputs=inputs,
-                noise=noise,
-                exit_index=3,
-                generator=rng,
-                video_shift=12.0,
-                progress=progress,
-                inference_full_length=True,
-                output_device="cpu" if cfg["inference"].get("stream_decode", False) else None,
-                inference_forward=memory_forward,
-            )
+            def make_progress(start_time, *, row=row, geometry=geometry):
+                def _progress(chunk):
+                    if rank == 0:
+                        torch.cuda.synchronize()
+                        print(
+                            f"CHUNK key={row['key']} chunk={chunk}/{geometry.rollout_latents // 5}"
+                            f" seconds={time.perf_counter() - start_time:.3f}",
+                            flush=True,
+                        )
+
+                return _progress
+
+            if audio_on:
+                joint_inputs = inputs_cls(
+                    condition.prompt_embeds.to(device).bfloat16(),
+                    condition.text_token_tags.to(device, torch.long),
+                    patchify_video(anchor),
+                    views.float(),
+                    intrinsics.float(),
+                    **({"memory": memory_forward} if memory_forward is not None else {}),
+                )
+                dist.barrier()
+                torch.cuda.synchronize()
+                generation_start = time.perf_counter()
+                joint_rollout = joint_core.rollout(
+                    joint_inputs,
+                    generator=rng,
+                    exit_index=3,
+                    progress=make_progress(generation_start),
+                    total_chunks=geometry.rollout_latents // 5,
+                    inference_full_length=True,
+                    output_device="cpu" if streaming else None,
+                )
+                video_latents, rollout_audio = joint_rollout.clean
+                decode_audio_steps, _ = audio_window_for_frames(geometry.source_frames)
+                audio_rows = rollout_audio[:, :, :decode_audio_steps].flatten(1, 2).contiguous()
+            else:
+                audio_t = sample_shifted_timestep(
+                    1, 3.0, device, torch.float32, generator=rng
+                ).reshape(())
+                broadcast_sequence_parallel_tensor(audio_t)
+                audio = scale_noise(silence, random_like(silence), audio_t)
+                inputs = H3SGFInputs(
+                    condition.prompt_embeds.to(device).bfloat16(),
+                    condition.text_token_tags.to(device),
+                    patchify_video(anchor),
+                    audio,
+                    audio_t,
+                    views,
+                    intrinsics,
+                    48,
+                    84,
+                    0.999,
+                    world > 1,
+                )
+                noise = random_like(
+                    torch.empty(1, 24, geometry.rollout_latents, 48, 84, device=device)
+                )
+                dist.barrier()
+                torch.cuda.synchronize()
+                generation_start = time.perf_counter()
+                rollout = h3_sgf_rollout(
+                    student=model,
+                    inputs=inputs,
+                    noise=noise,
+                    exit_index=3,
+                    generator=rng,
+                    video_shift=12.0,
+                    progress=make_progress(generation_start),
+                    inference_full_length=True,
+                    output_device="cpu" if streaming else None,
+                    inference_forward=memory_forward,
+                )
+                video_latents = rollout.cache_target
             torch.cuda.synchronize()
             dist.barrier()
             generation_seconds = time.perf_counter() - generation_start
-            streaming = bool(cfg["inference"].get("stream_decode", False))
 
             def decode_progress(_count):
                 heartbeat = torch.ones((), device=device, dtype=torch.int32)
                 dist.broadcast(heartbeat, src=0)
 
             if rank != 0 and streaming:
-                # Hour-long VAE/encoding can exceed the process-group timeout.
-                # Participate in each bounded temporal chunk's progress event.
                 while True:
                     event = torch.empty((), device=device, dtype=torch.int32)
                     dist.broadcast(event, src=0)
@@ -491,15 +606,16 @@ def generate(args):
                     if cfg["inference"].get("save_latents", False):
                         from safetensors.torch import save_file
 
+                        saved_latents = {
+                            "generated_latents": video_latents[:, :, : geometry.decode_latents]
+                            .float()
+                            .cpu()
+                            .contiguous()
+                        }
+                        if audio_rows is not None:
+                            saved_latents["audio_rows"] = audio_rows.float().cpu().contiguous()
                         save_file(
-                            {
-                                "generated_latents": rollout.cache_target[
-                                    :, :, : geometry.decode_latents
-                                ]
-                                .float()
-                                .cpu()
-                                .contiguous()
-                            },
+                            saved_latents,
                             str(dest / (row["key"] + ".latents.safetensors")),
                         )
                     fps = exported_fps(float(row["fps"]), args.fps_policy)
@@ -507,7 +623,7 @@ def generate(args):
                     decode_start = time.perf_counter()
                     visual = decode_write(
                         vae,
-                        rollout.cache_target,
+                        video_latents,
                         geometry,
                         output,
                         fps,
@@ -515,10 +631,40 @@ def generate(args):
                         streaming=streaming,
                         progress=decode_progress if streaming else None,
                     )
+                    ffmpeg = _ffmpeg_executable()
+                    audio_artifacts = {}
+                    wav_path = None
+                    if audio_on:
+                        waveform = decode_audio(
+                            audio_vae=audio_vae,
+                            rows=audio_rows,
+                            device=device,
+                            pixel_frames=geometry.source_frames,
+                        )
+                        wav_bytes = encode_wav(waveform=waveform, sample_rate=AUDIO_RATE)
+                        wav_path = dest / (row["key"] + ".wav")
+                        wav_part = wav_path.with_name("." + wav_path.name + ".tmp")
+                        try:
+                            wav_part.write_bytes(wav_bytes)
+                            wav_part.replace(wav_path)
+                        finally:
+                            wav_part.unlink(missing_ok=True)
+                        mux_audio_file(video_path=output, wav_path=wav_path, ffmpeg=ffmpeg)
+                        audio_artifacts = dict(
+                            audio=dict(
+                                enabled=True,
+                                profile=AUDIO_PROFILE,
+                                sample_rate=AUDIO_RATE,
+                                latent_steps=decode_audio_steps,
+                                rollout_latent_steps=int(rollout_audio.shape[2]),
+                                samples=int(waveform.shape[-1]),
+                                seconds=waveform.shape[-1] / AUDIO_RATE,
+                                rms=float(waveform.square().mean().sqrt()),
+                                peak=float(waveform.abs().max()),
+                            ),
+                            audio_wav_sha256=sha(wav_path),
+                        )
                     decode_seconds = time.perf_counter() - decode_start
-                    import imageio_ffmpeg
-
-                    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
                     compare = output.with_name(output.stem + ".compare.mp4")
                     part = compare.with_name("." + compare.stem + ".tmp.mp4")
                     if row.get("input_kind") != "demo":
@@ -552,7 +698,18 @@ def generate(args):
                             ],
                             check=True,
                         )
-                        part.replace(compare)
+                        if wav_path is not None:
+                            try:
+                                mux_audio_file(
+                                    video_path=part,
+                                    wav_path=wav_path,
+                                    output_path=compare,
+                                    ffmpeg=ffmpeg,
+                                )
+                            finally:
+                                part.unlink(missing_ok=True)
+                        else:
+                            part.replace(compare)
                     from decord import VideoReader, cpu
 
                     for path in (output,) if row.get("input_kind") == "demo" else (output, compare):
@@ -602,19 +759,24 @@ def generate(args):
                             nfe=4,
                             forwards_per_chunk=5,
                             window_chunks=6,
+                            **window_settings,
                             chunk_latents=5,
                             context_noise=0,
-                            camera_translation_transform="logd4",
+                            camera_translation_transform=transform,
                             camera_intrinsics_mode="wan_fixed",
                             student_rope_mode="sliding_local",
                             kv_cache="raw_before_rope_and_prope",
-                            audio_condition_policy="fixed_noised_encoded_158f_silence_per_rollout",
+                            audio_condition_policy=(
+                                "joint_generated"
+                                if audio_on
+                                else "fixed_noised_encoded_158f_silence_per_rollout"
+                            ),
                             tail_camera_policy="repeat_last_available_latent_only_for_codec_tail",
                             output_sha256=sha(output),
                             compare_sha256=sha(compare)
                             if row.get("input_kind") != "demo"
                             else None,
-                            stream_decode=bool(cfg["inference"].get("stream_decode", False)),
+                            stream_decode=streaming,
                             storyboard_sha256=sha(output.with_suffix(".storyboard.jpg")),
                             latents_sha256=(
                                 sha(dest / (row["key"] + ".latents.safetensors"))
@@ -623,6 +785,7 @@ def generate(args):
                             ),
                             visual_samples=visual,
                             gpu_peak_memory_gib=torch.cuda.max_memory_allocated() / 2**30,
+                            **audio_artifacts,
                             **memory_artifacts,
                         ),
                     )
@@ -636,11 +799,26 @@ def generate(args):
                         )
                         dist.broadcast(event, src=0)
             dist.barrier()
-            del rollout, inputs, noise, values, anchor, audio, condition, memory_forward
+            del (
+                rollout,
+                joint_rollout,
+                inputs,
+                joint_inputs,
+                noise,
+                values,
+                anchor,
+                audio,
+                video_latents,
+                rollout_audio,
+                audio_rows,
+                condition,
+                memory_forward,
+            )
             gc.collect()
             torch.cuda.empty_cache()
     finally:
         dist.destroy_process_group()
+    return step
 
 
 def run_source_length_inference(config):
@@ -650,6 +828,7 @@ def run_source_length_inference(config):
     import torch
     import torch.distributed as dist
 
+    from .audio import inference_audio_enabled
     from .fsdp import initialize_distributed
 
     inference = config["inference"]
@@ -661,11 +840,12 @@ def run_source_length_inference(config):
         model_dir=config["model"]["checkpoint_path"],
         checkpoint=config["checkpoint"]["resume_from"],
         weight_source=config["checkpoint"]["weight_source"],
-        silence=config["data"]["silence_latents_path"],
+        silence=config["data"].get("silence_latents_path"),
         output_dir=config["runtime"]["output_dir"],
-        expected_step=int(inference["expected_step"]),
+        expected_step=inference.get("expected_step"),
         fps_policy=inference["fps_policy"],
         noise_seed=int(config["validation"]["noise_seed"]),
+        audio_enabled=inference_audio_enabled(config),
     )
     if int(os.environ.get("RANK", "0")) == 0:
         (Path(args.output_dir) / "WORKER_COMPLETE.json").unlink(missing_ok=True)
@@ -682,8 +862,6 @@ def run_source_length_inference(config):
         )
     local = int(os.environ["LOCAL_RANK"])
     if sp == 1 and not dist.is_initialized():
-        # The source-length result/decode protocol uses collectives even for a
-        # single GPU; the shared training helper intentionally skips this case.
         torch.cuda.set_device(local)
         dist.init_process_group(backend="nccl", init_method="env://")
     initialize_distributed(sp_size=sp, local_rank=local)
@@ -696,15 +874,16 @@ def run_source_length_inference(config):
     if phase == "prepare":
         dist.destroy_process_group()
         return 0
-    generate(args)
+    step = generate(args)
     if local == 0:
         atomic_json(
             Path(args.output_dir) / "WORKER_COMPLETE.json",
             {
                 "schema": "solarwm.h3-source-length-worker.v1",
                 "case_keys": [row["key"] for row in rows],
-                "step": args.expected_step,
+                "step": step,
                 "weight_source": args.weight_source,
+                "audio_enabled": args.audio_enabled,
                 "entrypoint": "python -m solar infer",
                 "config": config,
             },

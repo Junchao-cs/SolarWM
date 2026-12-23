@@ -26,23 +26,42 @@ def validate_memory_inference(config):
         raise ConfigurationError("inference.memory.enabled must be boolean")
     if not memory.get("enabled", False):
         return
+    from .audio import inference_audio_enabled
+
+    joint = inference_audio_enabled(config)
     if (
         config.get("action") != "infer"
         or config.get("train", {}).get("stage") != "stage2"
         or config["inference"].get("length_policy") != "source"
     ):
         raise ConfigurationError("Memory inference requires H3 Stage2 source-length inference")
-    if (
+    if joint:
+        from .audio import audio_enabled
+
+        train = config["train"]
+        if (
+            not audio_enabled(config)
+            or config["model"].get("camera_translation_transform") != "linear_d32"
+            or config["model"].get("max_prior_clean_chunks") != 5
+            or train.get("student_sink_video_latents") != 3
+            or train.get("local_window_camera", False)
+            or train.get("num_denoising_steps") != 4
+            or config["inference"].get("fps_policy") != "h3"
+        ):
+            raise ConfigurationError("Joint Memory requires linear_d32, W6, Sink3 and H3 SGF4")
+    elif (
         config["checkpoint"].get("weight_source") != "ema"
         or config["inference"].get("expected_step") != 3900
     ):
         raise ConfigurationError("Memory transfer requires official Stage2 FIX3900 EMA")
     if not isinstance(memory.get("path"), str) or not memory["path"].strip():
         raise ConfigurationError("Specify --memory-lora /path/to/memory-lora")
-    step = memory.get("expected_step", 1050)
-    if isinstance(step, bool) or not isinstance(step, int) or step <= 0:
+    step = memory.get("expected_step", None if joint else 1050)
+    if not (joint and step is None) and (type(step) is not int or step <= 0):
         raise ConfigurationError("inference.memory.expected_step must be a positive integer")
-    if memory.get("weight_source", "live") != "live":
+    if joint and memory.get("weight_source", "live") not in ("live", "ema"):
+        raise ConfigurationError("inference.memory.weight_source must be live or ema")
+    if not joint and memory.get("weight_source", "live") != "live":
         raise ConfigurationError("This transfer profile uses LIVE Memory adapter.pt, not EMA")
     if not isinstance(memory.get("save_bank", True), bool):
         raise ConfigurationError("inference.memory.save_bank must be boolean")
@@ -215,7 +234,11 @@ def save_memory_trace(dest, key, forward, identity):
             memory_source="completed generated latent chunks only; no GT or future video",
             camera_c2w=forward.c2w.tolist(),
             camera_K=forward.K.tolist(),
-            kv_cache="recent five chunks, raw before RoPE/PRoPE; no persistent Memory KV",
+            kv_cache=(
+                "recent five AV chunks and first three video latents, raw before RoPE/PRoPE"
+                if identity.get("sink_video_latents")
+                else "recent five chunks, raw before RoPE/PRoPE; no persistent Memory KV"
+            ),
             latent_bank_sha256=bank_sha,
         ),
     )

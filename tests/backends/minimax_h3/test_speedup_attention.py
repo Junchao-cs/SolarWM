@@ -95,7 +95,7 @@ def _assert_accuracy(candidate, reference, gold, *, factor, names=("out", "dq", 
         )
 
 
-# ------------------------------------------------------------------------- cuDNN attention
+# cuDNN attention
 
 
 def _attention_inputs(sequence, keys, heads, seed):
@@ -199,7 +199,7 @@ def test_cudnn_switch_follows_the_stage_scope(monkeypatch):
     assert fast_attention.cudnn_enabled()
 
 
-# --------------------------------------------------------------------------------- W6 (Stage1)
+# W6 (Stage1)
 
 
 def _w6_layout():
@@ -244,8 +244,8 @@ def test_w6_segment_attention_matches_masked_attention_accuracy():
     before = dict(w6.COUNTERS)
     ours = _with_grads(lambda *qkv: w6.w6_attention(*qkv, plan), *inputs)
     assert _delta(w6.COUNTERS, before) == {"forward": 1, "backward": 1}
-    # Per-run dK/dV are rounded to BF16 before their FP32 sum over runs (WORK_LOG r02: 1.13x
-    # and 1.21x the compiled Flex reference's dK/dV FP64 distance).
+    # Each segment rounds dK/dV to BF16 before the FP32 sum, so its gradients can differ
+    # from those of a single masked attention pass.
     _assert_accuracy(ours, reference, gold, factor=1.5)
 
 
@@ -287,7 +287,7 @@ def test_w6_prefix_reuse_is_bitwise_to_the_full_document():
     assert torch.equal(reused, full_second[:, prefix:])
 
 
-# ------------------------------------------------------------------------------ SGF (Stage2)
+# SGF (Stage2)
 
 SGF_TAGS = np.ones(61, dtype=np.int64)
 SGF_GRID = (8, 12)

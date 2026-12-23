@@ -7,6 +7,7 @@ native prefix ``[0:96)`` exactly.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -17,6 +18,8 @@ H3_NATIVE_MM_ROPE_DIM = 96
 H3_CAMERA_PROPE_DIM_START = 96
 H3_CAMERA_PROPE_DIM_END = 128
 H3_CAMERA_TRANSLATION_TRANSFORM = "logd4"
+H3_CAMERA_TRANSLATION_TRANSFORMS = ("linear", "linear_d4", "linear_d5", "logd4")
+_LINEAR_DIVISOR_RE = re.compile(r"^linear_d([0-9]+(?:\.[0-9]+)?)$")
 
 # H3 uses the shared normalized Wan intrinsics.
 WAN_FIXED_FX = 969.6969696969696 / (960.0 * 2.0)
@@ -34,9 +37,54 @@ class H3CameraSuffixMatrices:
     output: np.ndarray
 
 
-def h3_fused_prope_contract() -> dict[str, object]:
+def is_valid_h3_camera_translation_transform(transform: object) -> bool:
+    """Return True if ``transform`` is ``logd4``, ``linear``, or ``linear_d<C>`` (C > 0)."""
+
+    if not isinstance(transform, str):
+        return False
+    normalized = transform.strip().lower()
+    if normalized in {"linear", "logd4"}:
+        return True
+    match = _LINEAR_DIVISOR_RE.match(normalized)
+    if match is None:
+        return False
+    divisor = float(match.group(1))
+    return bool(np.isfinite(divisor) and divisor > 0.0)
+
+
+def normalize_camera_translation_transform(transform: str | None) -> str:
+    """Validate and normalize H3 camera translation transform."""
+
+    if transform is None:
+        return H3_CAMERA_TRANSLATION_TRANSFORM
+    normalized = str(transform).strip().lower()
+    if not is_valid_h3_camera_translation_transform(normalized):
+        raise ValueError(
+            "H3 camera_translation_transform must be 'logd4', 'linear', or 'linear_d<C>' "
+            f"(with C > 0), got {transform!r}"
+        )
+    return normalized
+
+
+def camera_translation_linear_divisor(transform: str | None) -> float | None:
+    """Return the fixed linear translation divisor, or None for nonlinear transforms."""
+
+    selected = normalize_camera_translation_transform(transform)
+    if selected == "logd4":
+        return None
+    if selected == "linear":
+        return 1.0
+    match = _LINEAR_DIVISOR_RE.match(selected)
+    assert match is not None
+    return float(match.group(1))
+
+
+def h3_fused_prope_contract(
+    translation_transform: str = H3_CAMERA_TRANSLATION_TRANSFORM,
+) -> dict[str, object]:
     """Return the checkpoint-visible H3 fused-PRoPE fingerprint."""
 
+    selected = normalize_camera_translation_transform(translation_transform)
     return {
         "order": "native_mm_rope_then_camera_prope",
         "native_mm_rope_head_slice": [0, H3_NATIVE_MM_ROPE_DIM],
@@ -44,7 +92,7 @@ def h3_fused_prope_contract() -> dict[str, object]:
             H3_CAMERA_PROPE_DIM_START,
             H3_CAMERA_PROPE_DIM_END,
         ],
-        "relative_translation_transform": H3_CAMERA_TRANSLATION_TRANSFORM,
+        "relative_translation_transform": selected,
         "relative_pose": "first_frame_relative_w2c",
         "input_pose": "absolute_c2w",
         "input_intrinsics": "normalized_K",
@@ -181,13 +229,51 @@ def _invert_K(Ks: np.ndarray) -> np.ndarray:
     return output
 
 
+def scale_relative_viewmats(viewmats: object, *, divisor: float) -> np.ndarray:
+    """Scale relative W2C translation ``t' = t / divisor`` in FP32/FP64.
+
+    This is an exact SE(3) similarity conjugacy ``D_c V D_c^{-1}`` that preserves
+    strict relative pose invariance between every pair of frames while keeping
+    translation norms in an O(1) numerical range.
+    """
+
+    if not np.isfinite(divisor) or float(divisor) <= 0.0:
+        raise ValueError(f"divisor must be finite and positive, got {divisor!r}")
+    values = _floating_array(viewmats, name="viewmats")
+    if values.ndim < 2 or values.shape[-2:] != (4, 4):
+        raise ValueError(f"viewmats must end in [4,4], got {values.shape}")
+    output = np.array(values, copy=True)
+    if float(divisor) == 1.0:
+        return output
+    compute_dtype = np.float64 if values.dtype == np.float64 else np.float32
+    scaled = values[..., :3, 3].astype(compute_dtype, copy=False) / compute_dtype(divisor)
+    output[..., :3, 3] = scaled.astype(values.dtype, copy=False)
+    return output
+
+
+def apply_camera_translation_transform(
+    viewmats: object,
+    translation_transform: str = H3_CAMERA_TRANSLATION_TRANSFORM,
+) -> np.ndarray:
+    """Apply ``logd4``, ``linear``, or ``linear_d<C>`` to viewmats."""
+
+    selected = normalize_camera_translation_transform(translation_transform)
+    if selected == "logd4":
+        return logd4_relative_viewmats(viewmats)
+    divisor = camera_translation_linear_divisor(selected)
+    assert divisor is not None
+    return scale_relative_viewmats(viewmats, divisor=divisor)
+
+
 def prepare_camera_suffix_matrices(
     viewmats: object,
     Ks: object,
+    *,
+    translation_transform: str = H3_CAMERA_TRANSLATION_TRANSFORM,
 ) -> H3CameraSuffixMatrices:
-    """Prepare H3 logd4/fixed-K projective matrices."""
+    """Prepare H3 fixed-K projective matrices under ``linear`` or ``logd4`` translation."""
 
-    views = logd4_relative_viewmats(viewmats)
+    views = apply_camera_translation_transform(viewmats, translation_transform)
     intrinsics = validate_normalized_intrinsics(Ks)
     if views.ndim != 4 or views.shape[-2:] != (4, 4):
         raise ValueError(f"viewmats must be token-aligned [B,S,4,4], got {views.shape}")
@@ -238,6 +324,7 @@ def prope_qkv(
     *,
     viewmats: object,
     Ks: object,
+    camera_translation_transform: str = H3_CAMERA_TRANSLATION_TRANSFORM,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Callable[[object], np.ndarray]]:
     """Apply camera PRoPE to suffix ``[96:128)`` after native MM-RoPE."""
 
@@ -248,7 +335,9 @@ def prope_qkv(
         raise ValueError("H3 fused PRoPE requires equal [B,H,S,D] q/k/v tensors")
     if query.shape[-1] != H3_ATTENTION_HEAD_DIM:
         raise ValueError(f"H3 fused PRoPE requires attention head_dim=128, got {query.shape[-1]}")
-    matrices = prepare_camera_suffix_matrices(viewmats, Ks)
+    matrices = prepare_camera_suffix_matrices(
+        viewmats, Ks, translation_transform=camera_translation_transform
+    )
     if matrices.query.shape[:2] != (query.shape[0], query.shape[2]):
         raise ValueError("viewmats/K must align to the q/k/v batch and sequence")
 
@@ -291,18 +380,24 @@ __all__ = [
     "H3_CAMERA_PROPE_DIM_END",
     "H3_CAMERA_PROPE_DIM_START",
     "H3_CAMERA_TRANSLATION_TRANSFORM",
+    "H3_CAMERA_TRANSLATION_TRANSFORMS",
     "H3_NATIVE_MM_ROPE_DIM",
     "WAN_FIXED_CX",
     "WAN_FIXED_CY",
     "WAN_FIXED_FX",
     "WAN_FIXED_FY",
     "H3CameraSuffixMatrices",
+    "apply_camera_translation_transform",
+    "camera_translation_linear_divisor",
     "first_frame_relative_w2c",
     "h3_fused_prope_contract",
     "invert_se3",
+    "is_valid_h3_camera_translation_transform",
     "logd4_relative_viewmats",
+    "normalize_camera_translation_transform",
     "prepare_camera_suffix_matrices",
     "prope_qkv",
+    "scale_relative_viewmats",
     "select_camera_rows",
     "validate_absolute_c2w",
     "validate_normalized_intrinsics",

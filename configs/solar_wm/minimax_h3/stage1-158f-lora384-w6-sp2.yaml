@@ -145,7 +145,7 @@ checkpoint:
   initialization:
     student:
       path: /path/to/SolarWM-models/SolarWM-h3-33B-bid-stage0p5-158f
-      weight_source: ema
+      weight_source: ema/live
       stage: stage0p5
 runtime:
   output_dir: outputs/minimax-h3-stage1-158f-lora384-w6-sp2

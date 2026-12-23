@@ -6,7 +6,7 @@ Switch ``SOLARWM_H3_FUSED=1`` (default off: upstream's eager torch ops).
   ``norm(x) * (1 + scale[idx]) + shift[idx]`` with ``norm = nn.RMSNorm`` (torch's composite:
   FP32 statistics, BF16 result, BF16 weight multiply). Every BF16 rounding point of the eager
   chain is kept; only the order of the per-row mean of squares differs (FP32 sum), so results
-  can differ from eager by a BF16 ulp on rare elements (tier N1).
+  can differ from eager by one BF16 ulp on rare elements.
 * ``gated_residual(residual, gate, idx, update)`` = ``residual + gate[idx] * update``: same
   roundings as eager (bitwise).
 
@@ -206,7 +206,7 @@ def gated_residual(residual, gate, idx, update):
     return _GatedResidual.apply(residual, gate.contiguous(), idx, update)
 
 
-# ----------------------------------------------------------------------- q/k norm + rotary
+# q/k norm + rotary
 #
 # ``_apply_rotary_emb(norm(x), cos, sin)`` for x [B, S, H, 128] (rotary on dims [0, R)):
 # per (row, head) RMSNorm over 128 with BF16 weight, then rotate-half on the first R dims
@@ -479,7 +479,7 @@ __all__ = [
 ]
 
 
-# ----------------------------------------------------------------------------------- SwiGLU
+# SwiGLU
 #
 # diffusers ``SwiGLU``: ``h, g = proj(x).chunk(2, -1); return h * silu(g)``. One kernel reads the
 # projection output once and writes the product (eager: silu pass, mul pass, plus the chunk's cat

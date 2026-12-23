@@ -50,11 +50,11 @@ def retrieval_scores(query_c2w, candidate_c2w, intrinsics, *, width=1344, height
     return overlap - 0.2 * (distance + 4 * angle)
 
 
-def select_memory(c2w, K, chunk_index, *, top_k=5, recent_chunks=5):
-    """Select up to top_k historical latents, excluding the recent context window."""
+def select_memory(c2w, K, chunk_index, *, top_k=5, recent_chunks=5, sink_latents=0):
+    """Select up to top_k historical latents, excluding the recent window and video sink."""
     poses = np.asarray(c2w)
     stop = max(0, chunk_index - recent_chunks) * 5
-    candidates = np.arange(stop, dtype=np.int64)
+    candidates = np.arange(sink_latents, stop, dtype=np.int64)
     if not len(candidates):
         return candidates, np.empty(0)
     query = 5 * chunk_index + 4

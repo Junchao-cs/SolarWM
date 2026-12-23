@@ -234,6 +234,7 @@ def adaptive_rescale_non_diffusion_losses(
     gather_fn: GatherFn | None = None,
     process_group: object | None = None,
     eps: float = 1e-5,
+    valid_samples: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """AnyFlow adaptive rescaling with empty-class-safe logical-DP gather.
 
@@ -271,6 +272,17 @@ def adaptive_rescale_non_diffusion_losses(
             f"{global_loss.numel()} vs {global_is_diffusion.numel()}"
         )
 
+    if valid_samples is not None:
+        if valid_samples.shape != is_diffusion.shape:
+            raise ValueError("valid-sample flags differ from AnyFlow losses")
+        global_valid = _gather_flattened(
+            valid_samples.to(device=per_sample_loss.device, dtype=torch.bool),
+            gather_fn=gather_fn,
+            process_group=process_group,
+        )
+        if global_valid.shape != global_is_diffusion.shape:
+            raise ValueError("gathered valid-sample flags differ from AnyFlow losses")
+        global_is_diffusion = global_is_diffusion & global_valid
     with torch.no_grad():
         candidates = global_loss[global_is_diffusion]
         candidates = candidates[torch.isfinite(candidates)]

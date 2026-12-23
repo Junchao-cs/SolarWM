@@ -18,6 +18,8 @@ H3_VIDEO_VAE_SEED = 42
 H3_AUDIO_HOP_LENGTH = 800
 H3_AUDIO_LATENTS = 263
 H3_SILENCE_METADATA = {"artifact": "official-audiovae-encoded-stereo-zero-waveform"}
+H3_UNCOND_SCHEMA = "solarwm.minimax-h3-uncond.v1"
+H3_UNCOND_DEFAULT_TEXT = " "
 
 
 def _pixels(value: Any, *, device: Any) -> Any:
@@ -81,6 +83,106 @@ def encode_joint_prompt_condition(
     if tuple(hidden.shape) != (len(token_ids), 5120):
         raise DataContractError("H3 Qwen hidden state has the wrong shape")
     return hidden, tags_tensor
+
+
+def encode_uncond_prompt_condition(
+    *,
+    text: str = H3_UNCOND_DEFAULT_TEXT,
+    processor: Any,
+    tokenizer: Any,
+    text_encoder: Any,
+    device: Any,
+) -> tuple[Any, Any]:
+    """Encode an unconditional empty-text probe via Qwen3-VL layer 50 (musubi-tuner style).
+
+    Unlike joint image+caption conditioning, the unconditional probe carries no
+    ``<Picture 1>`` vision tokens and defaults to a single space ``" "`` (falling
+    back to ``" "`` if ``""`` tokenizes to zero IDs under ``add_special_tokens=False``).
+    """
+
+    import torch
+
+    probe_text = str(text)
+    token_ids = tokenizer(probe_text, add_special_tokens=False)["input_ids"]
+    if not token_ids and probe_text == "":
+        token_ids = tokenizer(H3_UNCOND_DEFAULT_TEXT, add_special_tokens=False)["input_ids"]
+    if not token_ids:
+        raise DataContractError("H3 unconditional probe text produced no tokens")
+    tags = [1] * len(token_ids)
+    input_ids = torch.tensor([token_ids], dtype=torch.long, device=device)
+    kwargs: dict[str, Any] = {
+        "input_ids": input_ids,
+        "attention_mask": torch.ones_like(input_ids),
+        "use_cache": False,
+        "output_hidden_states": True,
+    }
+    if hasattr(processor, "create_mm_token_type_ids"):
+        kwargs["mm_token_type_ids"] = torch.tensor(
+            processor.create_mm_token_type_ids([token_ids]),
+            dtype=torch.long,
+            device=device,
+        )
+    outputs = text_encoder.model(**kwargs)
+    if len(outputs.hidden_states) <= H3_TEXT_ENCODER_LAYER:
+        raise DataContractError("H3 Qwen has no hidden state 50")
+    hidden = outputs.hidden_states[H3_TEXT_ENCODER_LAYER][0].to(torch.bfloat16).contiguous().cpu()
+    tags_tensor = torch.tensor(tags, dtype=torch.long)
+    if tuple(hidden.shape) != (len(token_ids), 5120):
+        raise DataContractError("H3 unconditional Qwen hidden state has the wrong shape")
+    return hidden, tags_tensor
+
+
+def load_uncond_prompt_cache(path: str) -> tuple[Any, Any, dict[str, Any]]:
+    """Load and validate a pre-encoded empty-text unconditional probe safetensors file."""
+
+    import hashlib
+    from pathlib import Path
+
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import load_file
+
+    resolved = Path(str(path))
+    if not resolved.is_file():
+        raise DataContractError(f"H3 unconditional prompt cache does not exist: {resolved}")
+    tensors = load_file(str(resolved), device="cpu")
+    with safe_open(str(resolved), framework="pt", device="cpu") as handle:
+        raw_meta = dict(handle.metadata() or {})
+    if "prompt_embeds" not in tensors:
+        raise DataContractError("H3 unconditional prompt cache is missing 'prompt_embeds'")
+    embeds = tensors["prompt_embeds"]
+    if embeds.ndim == 3 and embeds.shape[0] == 1:
+        embeds = embeds[0]
+    if embeds.ndim != 2 or embeds.shape[0] < 1 or embeds.shape[1] != 5120:
+        raise DataContractError(
+            f"H3 unconditional prompt_embeds must be [L, 5120] with L>=1, got {tuple(embeds.shape)}"
+        )
+    if embeds.dtype not in {torch.bfloat16, torch.float32}:
+        raise DataContractError(
+            f"H3 unconditional prompt_embeds must be BF16 or FP32, got {embeds.dtype}"
+        )
+    if not bool(torch.isfinite(embeds).all().item()):
+        raise DataContractError("H3 unconditional prompt_embeds contains non-finite values")
+    embeds = embeds.to(torch.bfloat16).contiguous()
+    if "text_token_tags" in tensors:
+        tags = tensors["text_token_tags"].to(torch.long).reshape(-1)
+        if tuple(tags.shape) != (embeds.shape[0],):
+            raise DataContractError("H3 unconditional text_token_tags length differs from embeds")
+        if not bool((tags == 1).all().item()):
+            raise DataContractError(
+                "H3 unconditional text_token_tags must contain only TEXT_TAG (1)"
+            )
+    else:
+        tags = torch.ones((embeds.shape[0],), dtype=torch.long)
+    sha256 = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    profile = {
+        "schema": raw_meta.get("schema", H3_UNCOND_SCHEMA),
+        "tokens": int(embeds.shape[0]),
+        "sha256": sha256,
+        "uncond_text": raw_meta.get("uncond_text", H3_UNCOND_DEFAULT_TEXT),
+        "qwen_hidden_state": int(raw_meta.get("qwen_hidden_state", H3_TEXT_ENCODER_LAYER)),
+    }
+    return embeds, tags.contiguous(), profile
 
 
 class OfficialH3Codec(H3Codec):
@@ -259,6 +361,10 @@ __all__ = [
     "H3_AUDIO_LATENTS",
     "H3_SILENCE_METADATA",
     "H3_TEXT_ENCODER_LAYER",
+    "H3_UNCOND_DEFAULT_TEXT",
+    "H3_UNCOND_SCHEMA",
     "H3_VIDEO_VAE_SEED",
     "OfficialH3Codec",
+    "encode_uncond_prompt_condition",
+    "load_uncond_prompt_cache",
 ]

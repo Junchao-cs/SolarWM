@@ -10,9 +10,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import yaml
 
 from solar.backends.minimax_h3.config import validate_h3_config
+from solar.config import load_config
 from solar.errors import (
     BackendContractError,
     CheckpointError,
@@ -24,9 +24,9 @@ EXAMPLES = Path(__file__).resolve().parents[3] / "configs/solar_wm/minimax_h3"
 
 
 def _config(stage):
-    return yaml.safe_load(
-        (EXAMPLES / f"{stage}-158f-lora384-w6-sp{4 if stage == 'stage2' else 2}.yaml").read_text()
-    )
+    return load_config(
+        EXAMPLES / f"{stage}-158f-lora384-w6-sp{4 if stage == 'stage2' else 2}.yaml"
+    ).mutable_copy()
 
 
 @pytest.mark.parametrize("stage", ["stage1", "stage2"])
@@ -60,11 +60,34 @@ def test_sgf_rejects_semantic_drift(section, key, value):
 
 @pytest.mark.parametrize("stage", ["stage1", "stage2"])
 def test_causal_inference_examples_use_the_training_contract(stage):
-    config = yaml.safe_load(
-        (EXAMPLES / f"infer-{stage}-158f-sp{4 if stage == 'stage2' else 2}.yaml").read_text()
-    )
+    config = load_config(
+        EXAMPLES / f"infer-{stage}-158f-sp{4 if stage == 'stage2' else 2}.yaml"
+    ).mutable_copy()
     assert validate_h3_config(config).action == "infer"
     assert config["validation"]["num_inference_steps"] == 4
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "solar_wm/minimax_h3/stage1-158f-lora384-w6-sp2.yaml",
+        "solar_wm_audio/minimax_h3/stage1-inversecfg-158f-audio-lora384-sp2.yaml",
+        "solar_wm_audio/minimax_h3/stage2-158f-audio-lora384-sp4.yaml",
+    ],
+)
+def test_student_weight_choice_is_independent_of_other_roles(recipe):
+    path = EXAMPLES.parents[1] / recipe
+    key = "checkpoint.initialization.student.weight_source"
+    default = load_config(path)
+    assert default.resolved_digest == load_config(path, [f"{key}=ema"]).resolved_digest
+    live = load_config(path, [f"{key}=live"])
+    validate_h3_config(live.values)
+    expected = default.mutable_copy()
+    expected["checkpoint"]["initialization"]["student"]["weight_source"] = "live"
+    assert live.values == expected
+    assert live.resolved_digest != default.resolved_digest
+    with pytest.raises(ConfigurationError, match="weight_source"):
+        validate_h3_config(load_config(path, [f"{key}=unknown"]).values)
 
 
 def _lora():
@@ -132,6 +155,7 @@ def test_sgf_checkpoint_restores_both_optimizers_rng_reader_and_delayed_ema(
     runtime._global_step, runtime._weights_id = step, "parent"
     runtime.runtime_cfg = {"output_dir": str(tmp_path)}
     runtime.checkpoint_cfg = _config("stage2")["checkpoint"]
+    runtime.train_cfg = _config("stage2")["train"]
     runtime.contract = _checkpoint_contract(
         encoder_profile={}, silence_profile={}, base_model={}, config=_config("stage2")
     )

@@ -42,10 +42,15 @@ class H3RawKVCache:
     """Each SP rank owns its head shard, before MM-RoPE and camera PRoPE."""
 
     layers: dict[int, list[tuple[int, torch.Tensor, torch.Tensor]]] = field(default_factory=dict)
+    start_chunk: int = 0
+
+    # Retain only video rows from the first clean chunk, separate from the W6 ring.
+    sink_rows: int = 0
+    sink: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
 
     def history(self, layer: int, chunk_index: int):
         entries = self.layers.get(layer, [])
-        expected = list(range(max(0, chunk_index - 5), chunk_index))
+        expected = list(range(max(self.start_chunk, chunk_index - 5), chunk_index))
         if [entry[0] for entry in entries] != expected:
             raise RuntimeError(f"H3 KV history differs at layer={layer}, chunk={chunk_index}")
         return entries
@@ -54,13 +59,30 @@ class H3RawKVCache:
         if torch.is_grad_enabled():
             raise RuntimeError("H3 raw KV commits must be detached no-grad forwards")
         entries = self.history(layer, chunk_index)
+        if chunk_index == 0 and self.sink_rows:
+            self.sink[layer] = (
+                key[:, : self.sink_rows].detach().clone(),
+                value[:, : self.sink_rows].detach().clone(),
+            )
         self.layers[layer] = [
             *entries,
             (chunk_index, key.detach().clone(), value.detach().clone()),
         ][-5:]
 
+    def snapshot(self) -> H3RawKVCache:
+        return H3RawKVCache(
+            layers={
+                layer: [(cid, k.detach().clone(), v.detach().clone()) for cid, k, v in entries]
+                for layer, entries in self.layers.items()
+            },
+            start_chunk=self.start_chunk,
+            sink_rows=self.sink_rows,
+            sink=dict(self.sink),  # Raw sink tensors are immutable after the first commit.
+        )
+
     def clear(self):
         self.layers.clear()
+        self.sink.clear()
 
 
 @dataclass(frozen=True)

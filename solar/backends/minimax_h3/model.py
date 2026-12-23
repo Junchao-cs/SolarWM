@@ -362,15 +362,25 @@ class SolarMiniMaxH3Transformer3DModel(H3AnyFlowConditioningMixin, MiniMaxH3Tran
         Callable[[torch.Tensor], torch.Tensor] | None,
         torch.Tensor | None,
     ]:
+        transform = (
+            str(prope_kwargs.get("camera_translation_transform", "logd4")).strip().lower()
+            if prope_kwargs
+            else "logd4"
+        )
+        extra_prope_kwargs = {
+            key: val
+            for key, val in (prope_kwargs or {}).items()
+            if key != "camera_translation_transform"
+        }
         if (
             prope_plan is not None
             and prope_plan.matrices is not None
             and fused_prope is True
-            and not prope_kwargs
+            and not extra_prope_kwargs
         ):
             # Layer 2..N of this forward: the camera matrices are those of layer 1.
-            if prope_plan.key != (query.shape[:2], query.dtype, query.device):
-                raise RuntimeError("H3 PRoPE plan reused with a different q shape/dtype")
+            if prope_plan.key != (query.shape[:2], query.dtype, query.device, transform):
+                raise RuntimeError("H3 PRoPE plan reused with a different q shape/dtype/transform")
             from .torch_prope import prope_apply
 
             PROPE_PLAN_COUNTERS["reused"] += 1
@@ -449,27 +459,28 @@ class SolarMiniMaxH3Transformer3DModel(H3AnyFlowConditioningMixin, MiniMaxH3Tran
             value = value.index_copy(1, indices, selected_v.transpose(1, 2))
             return query, key, value, apply_output, indices
         else:
-            # Einsum requires camera matrices and q/k/v to share a dtype. Cast
-            # only the small camera tensors. Identity matrices on non-camera
-            # rows make the operation token-selective without materialising
-            # selected q/k/v plus three full-sequence index_copy results.
-            dtype = query.dtype
+            # Keep camera geometry in FP32 while constructing SE(3) inverses and
+            # projective matrices (critical for raw first-frame-relative linear
+            # translations up to 20m), then cast only the final suffix matrices
+            # to query.dtype. Identity matrices on non-camera rows keep the
+            # operation token-selective without extra index_copy allocations.
+            cam_dtype = torch.float64 if viewmats.dtype == torch.float64 else torch.float32
             batch, sequence = query.shape[:2]
             full_viewmats = (
-                torch.eye(4, device=query.device, dtype=dtype)
+                torch.eye(4, device=query.device, dtype=cam_dtype)
                 .view(1, 1, 4, 4)
                 .expand(batch, sequence, 4, 4)
                 .clone()
             )
             full_intrinsics = (
-                torch.eye(3, device=query.device, dtype=dtype)
+                torch.eye(3, device=query.device, dtype=cam_dtype)
                 .view(1, 1, 3, 3)
                 .expand(batch, sequence, 3, 3)
                 .clone()
             )
-            full_viewmats = full_viewmats.index_copy(1, indices, viewmats.to(dtype))
-            full_intrinsics = full_intrinsics.index_copy(1, indices, intrinsics.to(dtype))
-            if prope_plan is not None and fused_prope is True and not prope_kwargs:
+            full_viewmats = full_viewmats.index_copy(1, indices, viewmats.to(cam_dtype))
+            full_intrinsics = full_intrinsics.index_copy(1, indices, intrinsics.to(cam_dtype))
+            if prope_plan is not None and fused_prope is True and not extra_prope_kwargs:
                 from .torch_prope import prope_apply, prope_matrices
 
                 # Same checks/shape validation as prope_qkv, then the matrices once.
@@ -477,8 +488,13 @@ class SolarMiniMaxH3Transformer3DModel(H3AnyFlowConditioningMixin, MiniMaxH3Tran
                     raise ValueError(
                         "H3 PRoPE plan requires token-aligned cameras and head_dim=128"
                     )
-                prope_plan.matrices = prope_matrices(full_viewmats, full_intrinsics)
-                prope_plan.key = (query.shape[:2], query.dtype, query.device)
+                prope_plan.matrices = prope_matrices(
+                    full_viewmats,
+                    full_intrinsics,
+                    translation_transform=transform,
+                    output_dtype=query.dtype,
+                )
+                prope_plan.key = (query.shape[:2], query.dtype, query.device, transform)
                 PROPE_PLAN_COUNTERS["built"] += 1
                 query, key, value, apply_output = prope_apply(
                     query.transpose(1, 2),
@@ -574,7 +590,10 @@ class SolarMiniMaxH3Transformer3DModel(H3AnyFlowConditioningMixin, MiniMaxH3Tran
             return cls._sgf_attention_forward(attn, query, key, value, sgf_attention)
 
         # H3 native MM-RoPE first, then token-selective camera PRoPE.
-        if _fused_active():
+        renderer_qk_rope = getattr(attn, "_renderer_qk_rope", None)
+        if renderer_qk_rope is not None:
+            query, key = renderer_qk_rope(query, key, attn.norm_q, attn.norm_k, *rotary_emb)
+        elif _fused_active():
             from .fused_ops import qk_norm_rope
 
             query = qk_norm_rope(attn.norm_q, query, *rotary_emb)
@@ -611,9 +630,10 @@ class SolarMiniMaxH3Transformer3DModel(H3AnyFlowConditioningMixin, MiniMaxH3Tran
                     f"MiniMax-H3 attention heads={attn.heads} must be divisible "
                     f"by sp_size={sp_size}"
                 )
-            query = sequence_model_parallel_all_to_all_4D(query, scatter_dim=2, gather_dim=1)
-            key = sequence_model_parallel_all_to_all_4D(key, scatter_dim=2, gather_dim=1)
-            value = sequence_model_parallel_all_to_all_4D(value, scatter_dim=2, gather_dim=1)
+            exchange = getattr(attn, "_renderer_sp_exchange", sequence_model_parallel_all_to_all_4D)
+            query = exchange(query, scatter_dim=2, gather_dim=1)
+            key = exchange(key, scatter_dim=2, gather_dim=1)
+            value = exchange(value, scatter_dim=2, gather_dim=1)
 
         if isinstance(attention_mask, H3SegmentPlan):
             attended = segment_attention(query, key, value, attention_mask, attn.h3_layer_index)
@@ -646,6 +666,10 @@ class SolarMiniMaxH3Transformer3DModel(H3AnyFlowConditioningMixin, MiniMaxH3Tran
                 attention_mask,
                 training=attn.training,
             ).transpose(1, 2)
+        elif (
+            attention_mask is None and getattr(attn, "_renderer_dense_attention", None) is not None
+        ):
+            attended = attn._renderer_dense_attention(query, key, value)
         elif attention_mask is None and _fast_attention.cudnn_enabled():
             attended = _fast_attention.cudnn_attention(query, key, value)
         else:
@@ -661,7 +685,7 @@ class SolarMiniMaxH3Transformer3DModel(H3AnyFlowConditioningMixin, MiniMaxH3Tran
             )
 
         if sp_enabled:
-            attended = sequence_model_parallel_all_to_all_4D(attended, scatter_dim=1, gather_dim=2)
+            attended = exchange(attended, scatter_dim=1, gather_dim=2)
 
         if apply_output is not None:
             if prope_indices is None:
@@ -702,6 +726,8 @@ class SolarMiniMaxH3Transformer3DModel(H3AnyFlowConditioningMixin, MiniMaxH3Tran
         stage0p5_sequence_parallel: bool = False,
         packed_sequence_parallel: bool | None = None,
         sgf_attention: Any = None,
+        event_hidden_states: torch.Tensor | None = None,
+        event_indices: torch.Tensor | None = None,
     ) -> MiniMaxH3TransformerOutput | tuple[torch.Tensor, torch.Tensor]:
         """Run upstream H3 with an optional dense/Flex mask and fused PRoPE.
 
@@ -768,6 +794,8 @@ class SolarMiniMaxH3Transformer3DModel(H3AnyFlowConditioningMixin, MiniMaxH3Tran
         ):
             raise ValueError("H3 W6 suffix evaluation expects exactly the noisy rows")
         if suffix_run is not None:
+            if event_hidden_states is not None or event_indices is not None:
+                raise ValueError("H3 suffix evaluation does not take Event inputs")
             # Noisy rows only: every input of the kept prefix is already reflected in
             # the cached keys/values, and no prefix row's output is read.
             video_embeds = self.proj_in(hidden_states.to(get_parameter_dtype(self.proj_in)))
@@ -781,12 +809,35 @@ class SolarMiniMaxH3Transformer3DModel(H3AnyFlowConditioningMixin, MiniMaxH3Tran
                 encoder_hidden_states.to(get_parameter_dtype(self.context_embedder))
             )
             text_embeds = self.token_refiner(text_embeds)
+            event_embeds = None
+            if event_hidden_states is not None or event_indices is not None:
+                if not getattr(self, "event_enabled", False):
+                    raise ValueError("Event inputs require an Event-enabled model")
+                if event_hidden_states is None or event_indices is None:
+                    raise ValueError("Event features and indices must be supplied together")
+                if not isinstance(attention_mask, H3SegmentPlan):
+                    from .stage2_conditions import ConditionedSGFAttention
+
+                    if not isinstance(sgf_attention, ConditionedSGFAttention) or (
+                        sgf_attention.layout.packed.event_indices is not event_indices
+                    ):
+                        raise ValueError("Event inputs require their causal visibility plan")
+                if event_indices.ndim != 1 or event_indices.numel() != event_hidden_states.shape[1]:
+                    raise ValueError("Event indices differ from the semantic token count")
+            if getattr(self, "event_enabled", False):
+                from .event_modules import refine_event
+
+                event_embeds = refine_event(
+                    model=self, hidden=event_hidden_states, prompt=encoder_hidden_states
+                )
             packed = text_embeds.new_zeros(
                 (text_embeds.shape[0], sequence_length, text_embeds.shape[-1])
             )
             packed = packed.index_copy(1, text_indices, text_embeds)
             packed = packed.index_copy(1, video_indices, video_embeds.to(text_embeds.dtype))
             packed = packed.index_copy(1, audio_indices, audio_embeds.to(text_embeds.dtype))
+            if event_embeds is not None:
+                packed = packed.index_copy(1, event_indices, event_embeds.to(text_embeds.dtype))
 
         temb = self._time_condition(timestep, r_timestep, parameter_dtype=get_parameter_dtype)
         adaln_indices = timestep_indices * MINIMAX_H3_MODALITY_NUM + token_tags

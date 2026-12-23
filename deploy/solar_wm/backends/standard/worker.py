@@ -50,13 +50,11 @@ def run(args):
     # The deployed DiT cache uses False. Native VAE's independent context uses
     # True; leaking that setting into DiT changes its kernels and cache key.
     torch._inductor.config.emulate_precision_casts = False
-    compile_threads = int(os.environ.get("TORCHINDUCTOR_COMPILE_THREADS", "1"))
-    if compile_threads < 1:
-        raise ValueError("TORCHINDUCTOR_COMPILE_THREADS must be positive")
-    torch._inductor.config.compile_threads = compile_threads
-    os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = str(compile_threads)
+    # Keep the runtime aligned with the CLI even if torch was already imported.
+    torch._inductor.config.compile_threads = 1
     print(json.dumps(dict(event="compile_workers_configured", rank=rank,
-                          workers=compile_threads, seeded_dit_metadata_workers=1)), flush=True)
+                          workers=torch._inductor.config.compile_threads,
+                          seeded_dit_metadata_workers=1)), flush=True)
     initialize_distributed(sp_size=8, local_rank=local)
     control = dist.new_group(list(range(8)), backend="gloo", timeout=timedelta(hours=1))
     identity = [f"release-{uuid.uuid4().hex[:16]}" if rank == 0 else None]

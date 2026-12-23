@@ -12,7 +12,16 @@ from .torch_layout import _unique_row_interval_plan
 from .torch_mask import build_stage1_w6_block_mask
 
 
-def generate_stage1(model: Any, batch: Any, silence: Any, *, device: Any, seed: int) -> Any:
+def generate_stage1(
+    model: Any,
+    batch: Any,
+    silence: Any,
+    *,
+    device: Any,
+    seed: int,
+    event_enabled: bool = False,
+    max_prior_clean_chunks: int = 5,
+) -> Any:
     import torch
 
     if batch.rollout_camera_viewmats is None or batch.rollout_camera_K is None:
@@ -39,20 +48,44 @@ def generate_stage1(model: Any, batch: Any, silence: Any, *, device: Any, seed: 
     sigmas = torch.linspace(1.0, 0.0, 5, device=device, dtype=torch.float32)
     audio_schedule = make_shifted_schedule(5, shift=3.0, device=device)
     positions = native_video_position_grid(50, 48, 84, origin=float(tags.numel())).to(device)
+    event_hidden, onset = None, None
+    if event_enabled:
+        from .event_modules import event_model_inputs
+
+        event_hidden, onset = event_model_inputs(batch=batch, device=device)
     generated = []
     masks = {}
     with torch.no_grad():
+        if type(max_prior_clean_chunks) is not int or max_prior_clean_chunks not in {5, 8}:
+            raise ValueError("Stage1 sampling max_prior_clean_chunks must be 5 (W6) or 8 (W9)")
+        window_chunks = max_prior_clean_chunks + 1
         for chunk in range(10):
-            first = max(0, chunk - 5)
+            first = max(0, chunk - max_prior_clean_chunks)
             frames = (chunk - first + 1) * 5
-            layout = build_stage1_layout(tags.cpu(), frames, 48, 84, 283).to(device)
+            layout = build_stage1_layout(
+                tags.cpu(), frames, 48, 84, 283, window_chunks=window_chunks
+            ).to(device)
             selected_positions = positions[first * 5 * 1008 : (chunk + 1) * 5 * 1008]
             layout.position_ids.index_copy_(0, layout.clean_video_indices, selected_positions)
             layout.position_ids.index_copy_(0, layout.noisy_video_indices, selected_positions)
-            if frames not in masks:
-                masks[frames] = build_stage1_w6_block_mask(
-                    layout, batch_size=1, num_heads=None, device=device
+            event_kwargs = {}
+            if event_enabled:
+                from .event_video import event_video_layout
+
+                length = 0 if event_hidden is None else event_hidden.shape[1]
+                layout, attention_mask, event_indices = event_video_layout(
+                    layout, length=length, onset=onset, first_chunk=first
                 )
+                if event_hidden is not None:
+                    event_kwargs = dict(
+                        event_hidden_states=event_hidden, event_indices=event_indices
+                    )
+            else:
+                if frames not in masks:
+                    masks[frames] = build_stage1_w6_block_mask(
+                        layout, batch_size=1, num_heads=None, device=device
+                    )
+                attention_mask = masks[frames]
             placeholder = torch.zeros((1, 24, 5, 48, 84), device=device, dtype=torch.float32)
             clean = torch.cat((*generated[first:chunk], placeholder), dim=2)
             noisy = torch.zeros_like(clean)
@@ -85,7 +118,7 @@ def generate_stage1(model: Any, batch: Any, silence: Any, *, device: Any, seed: 
                     timestep=times,
                     r_timestep=targets,
                     timestep_indices=indices,
-                    attention_mask=masks[frames],
+                    attention_mask=attention_mask,
                     fused_prope=True,
                     prope_token_indices=layout.camera_video_indices,
                     prope_frame_ids=frame_ids,
@@ -94,6 +127,7 @@ def generate_stage1(model: Any, batch: Any, silence: Any, *, device: Any, seed: 
                     packed_sequence_parallel=is_sequence_parallel_enabled(),
                     return_dict=False,
                     **layout.transformer_kwargs(),
+                    **event_kwargs,
                 )
                 velocity = unpatchify_video(
                     prediction[:, layout.noisy_video_output_slice][:, -5 * 1008 :], 5, 48, 84

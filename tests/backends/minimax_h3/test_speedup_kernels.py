@@ -3,8 +3,8 @@
 Each kernel is called directly; its switch (``SOLARWM_H3_FUSED``, ``SOLARWM_H3_SWIGLU_FUSED``,
 ``SOLARWM_H3_PROPE_FUSED``, ``SOLARWM_H3_PROPE_V2``, ``SOLARWM_H3_A2A_COPY``) only selects it at
 the call sites. Kernels that keep every BF16 rounding of the eager chain are compared bitwise.
-Tier-N1 kernels (a reordered FP32 reduction) may differ from eager on rare elements; they must
-stay as close to an FP64 reference as the eager chain.
+Reordering an FP32 reduction can change the rounded BF16 result. These tests compare
+the fused and eager errors against the same FP64 reference.
 """
 
 from __future__ import annotations
@@ -275,7 +275,7 @@ def test_rope_prope_matches_eager_rotary_and_projection():
     xd = x.double().requires_grad_(True)
     gold = _eager_rope_prope(xd, cos.double(), sin.double(), matrix.double(), h3._apply_rotary_emb)
     gold.backward(grad.double())
-    # MM-RoPE on [0, 96) keeps every rounding of _apply_rotary_emb; PRoPE on [96, 128) is N1.
+    # MM-RoPE matches eager rounding on channels [0, 96). PRoPE can differ on channels [96, 128).
     for name, fused, eager, reference in (
         ("forward", fused_out, eager_out, gold.detach()),
         ("input gradient", fused_grad, eager_grad, xd.grad),

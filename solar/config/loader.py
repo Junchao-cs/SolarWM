@@ -120,6 +120,44 @@ def _apply_override(config: MutableMapping[str, Any], raw: str) -> None:
     node[keys[-1]] = value
 
 
+def resolve_weight_sources(config: dict[str, Any]) -> None:
+    """Resolve template choices in place before validation and provenance hashing."""
+
+    def select(spec: Any, default: str) -> None:
+        if isinstance(spec, dict) and spec.get("weight_source") == "ema/live":
+            spec["weight_source"] = default
+
+    model = config["model"]
+    av = config.get("data", {}).get("av")
+    audio = isinstance(av, dict) and av.get("enabled") is True
+    train = config.get("train")
+    inverse_cfg = train.get("inverse_cfg") if isinstance(train, dict) else None
+    inverse = isinstance(inverse_cfg, dict) and inverse_cfg.get("enabled") is True
+    select(model.get("frozen_adapter"), "live" if audio and not inverse else "ema")
+    inference = config.get("inference")
+    if isinstance(inference, dict):
+        select(inference.get("memory"), "live")
+
+    validation = config.get("validation")
+    if isinstance(validation, dict) and model.get("family") == "minimax_h3":
+        adapter = validation.get("stage2_adapter")
+        if isinstance(adapter, dict):
+            select(adapter, "ema")
+            if validation.get("num_inference_steps") is None:
+                validation["num_inference_steps"] = 4 if adapter.get("path") is not None else 30
+
+    checkpoint = config.get("checkpoint")
+    select(checkpoint, "ema")
+    if isinstance(checkpoint, dict) and isinstance(checkpoint.get("initialization"), dict):
+        for role, spec in checkpoint["initialization"].items():
+            if not isinstance(spec, dict):
+                continue
+            # Native Stage2 critic checkpoints contain only the live critic.
+            critic = role == "critic" and spec.get("stage") == "stage2"
+            renderer = model.get("family") == "minimax_h3_renderer"
+            select(spec, "live" if critic or renderer else "ema")
+
+
 def canonical_json(config: Mapping[str, Any]) -> bytes:
     """Return stable bytes used by manifests and checkpoint provenance."""
 
@@ -233,6 +271,7 @@ def load_config(
     for override in overrides:
         _apply_override(values, override)
     _validate_top_level(values)
+    resolve_weight_sources(values)
     _validate_json_value(values)
 
     # Import lazily to keep configuration loading usable without torch.

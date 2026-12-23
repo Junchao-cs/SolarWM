@@ -89,6 +89,7 @@ class H3OmniDMDRuntime(RendererTrainingRuntime):
     def _before_adapter(self, transformer: Any) -> None:
         from solar.backends.minimax_h3.lora import adapter_state_as_released, merge_lora_delta
 
+        super()._before_adapter(transformer)
         control = self.dmd["student_init"] if self.mode == "causal" else self.dmd["control"]
         merge_lora_delta(
             transformer,
@@ -124,11 +125,14 @@ class H3OmniDMDRuntime(RendererTrainingRuntime):
         )
         from solar.backends.minimax_h3.optional import load_transformer
 
+        from .speedups import configure_training_kernels
+
         seed = 0x48330000 + int(self.config["data"]["seed"])
         self.torch.manual_seed(seed)
         self.torch.cuda.manual_seed_all(seed)
         modules = load_transformer(self.model_cfg, device=self.device)
         modules.transformer.requires_grad_(False)
+        configure_training_kernels(modules.transformer)
         control = read_adapter(str(self.dmd["control"]))
         adapter = self.model_cfg["adapter"]
         ranks = (384,)

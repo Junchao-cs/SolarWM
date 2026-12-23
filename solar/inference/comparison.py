@@ -232,6 +232,8 @@ def publish_comparison_partition(
         )
         source_compare = sample_dir / "compare.mp4"
         if not source_compare.is_file():
+            source_compare = sample_dir / "generated.mp4"
+        if not source_compare.is_file():
             raise BackendContractError(f"validation slot {slot} lacks compare.mp4")
         compare_path = compare_dir / filename
         try:
