@@ -131,9 +131,7 @@ class H3SGFTrainingRuntime(H3TrainingRuntime):
         from .stage2_audio_weights import load_joint_sgf_weights
         from .weights import load_initial_weights
 
-        backup = {
-            key: param.detach().clone() for key, param in self.lora.parameter_by_key.items()
-        }
+        backup = {key: param.detach().clone() for key, param in self.lora.parameter_by_key.items()}
         try:
             if audio_enabled(self.config):
                 identity = load_joint_sgf_weights(config=self.config, role="ema", lora=self.lora)

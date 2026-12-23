@@ -202,9 +202,7 @@ def audio_checkpoint_config(config: Mapping[str, Any]) -> dict[str, Any] | None:
         }
     norm = str(config["train"].get("audio_loss_normalization", "supervised_mean"))
     objective = (
-        "sample-mean-skip-missing.v1"
-        if norm == "sample_mean"
-        else "supervised-sample-mean.v1"
+        "sample-mean-skip-missing.v1" if norm == "sample_mean" else "supervised-sample-mean.v1"
     )
     return {
         "profile": AUDIO_PROFILE,

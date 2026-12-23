@@ -1,8 +1,10 @@
 """One serial consumer. Graphs hold addresses, never session-specific values."""
+
 from collections import OrderedDict
 
 import torch
 import torch.distributed as dist
+
 from .tape import Tape
 
 

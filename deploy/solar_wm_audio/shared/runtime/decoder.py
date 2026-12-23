@@ -1,10 +1,10 @@
 """SP8 video pieces and the source-length stereo track."""
-from contextlib import contextmanager
-from pathlib import Path
+
 import os
 import time
+from contextlib import contextmanager
+from pathlib import Path
 
-import torch
 import torch.distributed as dist
 
 from ..media import pixels
@@ -30,16 +30,30 @@ class Decoder:
         self.rank = dist.get_rank()
         self.device = device
         self.backend = "streamrender" if args.streamrender else "current"
-        self.video = Backends(dict(vae_ranks=getattr(args, "native_vae_ranks", 8), streamrender_weights=args.streamrender),
-                              cfg, device=device, rank=self.rank, cache=Cache())
+        self.video = Backends(
+            dict(
+                vae_ranks=getattr(args, "native_vae_ranks", 8),
+                streamrender_weights=args.streamrender,
+            ),
+            cfg,
+            device=device,
+            rank=self.rank,
+            cache=Cache(),
+        )
         self.video.load(self.backend)
         self.stream_audio = args.stream_audio
         if self.rank == 0:
             from solar.backends.minimax_h3.optional import load_conditioners
+
             pixels.prepare(args.out)
             self.audio = load_conditioners(
-                cfg["model"], device=device, qwen=False, audio_vae=True,
-                video_vae=False, audio_vae_dtype="float32", schedulers=False,
+                cfg["model"],
+                device=device,
+                qwen=False,
+                audio_vae=True,
+                video_vae=False,
+                audio_vae_dtype="float32",
+                schedulers=False,
             ).audio_vae
 
     def start(self, stem):
@@ -52,6 +66,7 @@ class Decoder:
         self.stereo_ms = []
         if self.stream_audio and self.rank == 0:
             from ..vae.stereo import Stereo
+
             self.stereo = Stereo(self.audio, self.device)
 
     def receive(self, chunk, offset, cpu, timestamp):
@@ -64,13 +79,14 @@ class Decoder:
         if self.stereo:
             started = time.perf_counter()
             self.stereo.push(audio)
-            self.stereo_ms.append(1000*(time.perf_counter() - started))
+            self.stereo_ms.append(1000 * (time.perf_counter() - started))
         if self.stream_audio:
             dist.barrier()
 
     def finish(self, audio):
         from solar.backends.minimax_h3.audio import decode_audio
         from solar.inference.audio import _ffmpeg_executable, encode_wav, mux_audio_file
+
         self.video.finish()
         result = {}
         if self.rank == 0:
@@ -80,19 +96,31 @@ class Decoder:
             started = time.perf_counter()
             if self.stereo:
                 streamed = self.stereo.finish()
-                result.update(stereo_ms=self.stereo_ms, lookahead=self.stereo.context,
-                              drain_ms=1000*(time.perf_counter() - started))
+                result.update(
+                    stereo_ms=self.stereo_ms,
+                    lookahead=self.stereo.context,
+                    drain_ms=1000 * (time.perf_counter() - started),
+                )
             check = time.perf_counter()
-            waveform = decode_audio(audio_vae=self.audio, rows=audio.flatten(1,2),
-                                    device=self.device, pixel_frames=self.count)
+            waveform = decode_audio(
+                audio_vae=self.audio,
+                rows=audio.flatten(1, 2),
+                device=self.device,
+                pixel_frames=self.count,
+            )
             result["audio_ms"] = 1000 * (time.perf_counter() - check)
             if self.stereo:
                 delta = streamed - waveform
-                result.update(audio_max_abs=delta.abs().max().item(),
-                              audio_rmse=delta.square().mean().sqrt().item())
+                result.update(
+                    audio_max_abs=delta.abs().max().item(),
+                    audio_rmse=delta.square().mean().sqrt().item(),
+                )
                 waveform = streamed
-            result.update(frames=self.count, samples=waveform.size(-1),
-                          waveform_rms=waveform.square().mean().sqrt().item())
+            result.update(
+                frames=self.count,
+                samples=waveform.size(-1),
+                waveform_rms=waveform.square().mean().sqrt().item(),
+            )
             wav = self.stem.with_suffix(".wav")
             wav.write_bytes(encode_wav(waveform=waveform, sample_rate=32000))
             target = self.stem.with_suffix(".mp4")

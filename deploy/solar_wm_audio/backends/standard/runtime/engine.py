@@ -1,4 +1,5 @@
 """Model construction and shared, unpadded inputs for both backends."""
+
 import torch
 from safetensors.torch import load_file
 
@@ -17,9 +18,16 @@ def load(cfg, checkpoint, device):
         base, mc["adapter"], base_identity=_base_model_load_receipt(mc, base)
     )
     receipt = load_initial_weights(
-        dict(path=str(checkpoint.resolve(strict=True)), stage="stage2", weight_source="ema",
-             require_audio=True, student_sink_video_latents=3, local_window_camera=False),
-        lora, expected_camera_translation_transform="linear_d32",
+        dict(
+            path=str(checkpoint.resolve(strict=True)),
+            stage="stage2",
+            weight_source="ema",
+            require_audio=True,
+            student_sink_video_latents=3,
+            local_window_camera=False,
+        ),
+        lora,
+        expected_camera_translation_transform="linear_d32",
     )
     model.eval().requires_grad_(False)
     return model, receipt
@@ -38,9 +46,13 @@ def inputs(path, chunks, generator, device, step):
     anchor = data["anchor_latents"]
     if anchor.ndim == 4:
         anchor = anchor.unsqueeze(0)
-    if (prompt.shape != (1, len(tags), 5120) or tags.ndim != 1 or
-            not set(tags.tolist()) <= {0, 1} or anchor.shape != (1, 24, 1, 48, 84)
-            or not all(torch.isfinite(x).all() for x in data.values())):
+    if (
+        prompt.shape != (1, len(tags), 5120)
+        or tags.ndim != 1
+        or not set(tags.tolist()) <= {0, 1}
+        or anchor.shape != (1, 24, 1, 48, 84)
+        or not all(torch.isfinite(x).all() for x in data.values())
+    ):
         raise ValueError("Invalid H3 condition")
     n = 5 * chunks
     k = data["K"][:n].float()
@@ -60,5 +72,10 @@ def inputs(path, chunks, generator, device, step):
     noise = torch.randn(anchor.shape, device=device, generator=generator)
     broadcast_sp_tensor(noise)
     anchor = scale_noise(anchor.to(device).float(), noise, 0.999)
-    return JointInputs(prompt.to(device, torch.bfloat16), tags.to(device, torch.long),
-                       patchify_video(anchor), with_anchor(v), with_anchor(k))
+    return JointInputs(
+        prompt.to(device, torch.bfloat16),
+        tags.to(device, torch.long),
+        patchify_video(anchor),
+        with_anchor(v),
+        with_anchor(k),
+    )

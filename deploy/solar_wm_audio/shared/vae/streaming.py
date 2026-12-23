@@ -53,7 +53,11 @@ def _token_ids(dims: tuple[int, ...], device: torch.device, dtype: torch.dtype) 
         coords = torch.arange(0.5, size, dtype=dtype, device=device)
         coords = coords / size
         axes.append(2.0 * coords - 1.0)
-    return torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).flatten(0, len(dims) - 1).unsqueeze(0)
+    return (
+        torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1)
+        .flatten(0, len(dims) - 1)
+        .unsqueeze(0)
+    )
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -72,12 +76,20 @@ def _rope(t: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor
     return (t * cos) + (_rotate_half(t) * sin)
 
 
-def _unpack(x: torch.Tensor, patch: int, patch_t: int, frames: int, height: int, width: int) -> torch.Tensor:
+def _unpack(
+    x: torch.Tensor, patch: int, patch_t: int, frames: int, height: int, width: int
+) -> torch.Tensor:
     """video_vae.vae_vit._unpack_tensors_3d."""
     batch, _, channels = x.shape
     channels //= patch_t * patch * patch
-    x = x.view(batch, frames // patch_t, height // patch, width // patch, channels, patch_t, patch, patch)
-    return x.permute(0, 4, 1, 5, 2, 6, 3, 7).contiguous().reshape(batch, channels, frames, height, width)
+    x = x.view(
+        batch, frames // patch_t, height // patch, width // patch, channels, patch_t, patch, patch
+    )
+    return (
+        x.permute(0, 4, 1, 5, 2, 6, 3, 7)
+        .contiguous()
+        .reshape(batch, channels, frames, height, width)
+    )
 
 
 def _rms(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
@@ -87,8 +99,23 @@ def _rms(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tens
     return x if weight is None else x * weight
 
 
-def _attn_in(tokens, norm, eps, q_weight, q_bias, k_weight, k_bias,
-             v_weight, v_bias, q_eps, k_eps, heads, dim_head, cos, sin):
+def _attn_in(
+    tokens,
+    norm,
+    eps,
+    q_weight,
+    q_bias,
+    k_weight,
+    k_bias,
+    v_weight,
+    v_bias,
+    q_eps,
+    k_eps,
+    heads,
+    dim_head,
+    cos,
+    sin,
+):
     normed = _rms(tokens, norm, eps).to(tokens.dtype)
     shape = (tokens.shape[0], tokens.shape[1], heads, dim_head)
     query = F.linear(normed, q_weight, q_bias).view(shape)
@@ -99,7 +126,20 @@ def _attn_in(tokens, norm, eps, q_weight, q_bias, k_weight, k_bias,
     return query, key, value
 
 
-def _attn_out(tokens, attn, out_weight, out_bias, scale1, norm, eps, w1_weight, w1_bias, w2_weight, w2_bias, scale2):
+def _attn_out(
+    tokens,
+    attn,
+    out_weight,
+    out_bias,
+    scale1,
+    norm,
+    eps,
+    w1_weight,
+    w1_bias,
+    w2_weight,
+    w2_bias,
+    scale2,
+):
     tokens = tokens + F.linear(attn.reshape(tokens.shape), out_weight, out_bias) * scale1
     hidden = F.linear(_rms(tokens, norm, eps).to(tokens.dtype), w1_weight, w1_bias)
     hidden, gate = hidden.chunk(2, dim=-1)
@@ -158,7 +198,9 @@ class StreamingDecoder:
             self.first_table = load_table(Path(tables) / "first_window.pt")
             self.steady_table = load_table(Path(tables) / "steady.pt")
             first_frames = self.first_frame(self.chunk) + self.frames_of(self.chunk)
-            if tuple(self.first_table["a"].shape) != (3, first_frames) or tuple(self.steady_table["a"].shape) != (
+            if tuple(self.first_table["a"].shape) != (3, first_frames) or tuple(
+                self.steady_table["a"].shape
+            ) != (
                 self.window,
                 3,
                 self.ratio,
@@ -170,7 +212,10 @@ class StreamingDecoder:
         if self.compile and not (
             len(block.ff.net) == 3
             and isinstance(block.ff.net[0].activation, nn.SiLU)
-            and all(isinstance(n, nn.RMSNorm) for n in (block.norm1, block.norm2, block.attn.norm_q, block.attn.norm_k))
+            and all(
+                isinstance(n, nn.RMSNorm)
+                for n in (block.norm1, block.norm2, block.attn.norm_q, block.attn.norm_k)
+            )
             and block.attn.norm_q.weight is None
             and block.attn.norm_k.weight is None
         ):
@@ -246,7 +291,9 @@ class StreamingDecoder:
     def _tile(self, latent: torch.Tensor, new_stream: bool) -> torch.Tensor:
         weight = self.decoder.proj_in.weight
         post_weight = self.vae.post_quant_conv.weight
-        z = self.vae.post_quant_conv(latent.to(device=weight.device, dtype=post_weight.dtype)).to(weight.dtype)
+        z = self.vae.post_quant_conv(latent.to(device=weight.device, dtype=post_weight.dtype)).to(
+            weight.dtype
+        )
         key = (int(z.shape[-2]), int(z.shape[-1]))
         if self._plan is None or self._plan["latent"] != key:
             if not new_stream:
@@ -260,14 +307,18 @@ class StreamingDecoder:
         if not self.vae.use_tiling:
             raise ValueError("released H3 VAE requires spatial tiling")
         y_idx, y_len, y_overlap = self.vae._split_tiles(
-            z.shape[-2] * ratio, self.vae.tile_sample_min_height,
-            self.vae.tile_sample_min_overlap_height)
+            z.shape[-2] * ratio,
+            self.vae.tile_sample_min_height,
+            self.vae.tile_sample_min_overlap_height,
+        )
         x_idx, x_len, x_overlap = self.vae._split_tiles(
-            z.shape[-1] * ratio, self.vae.tile_sample_min_width,
-            self.vae.tile_sample_min_overlap_width)
+            z.shape[-1] * ratio,
+            self.vae.tile_sample_min_width,
+            self.vae.tile_sample_min_overlap_width,
+        )
         tiles = []
-        for top, height in zip(y_idx, y_len):
-            for left, width in zip(x_idx, x_len):
+        for top, height in zip(y_idx, y_len, strict=False):
+            for left, width in zip(x_idx, x_len, strict=False):
                 tiles.append((top // ratio, height // ratio, left // ratio, width // ratio))
         shapes = {(h, w) for _, h, _, w in tiles}
         if len(shapes) != 1:
@@ -280,8 +331,14 @@ class StreamingDecoder:
         attn = self.decoder.transformer_blocks[0].attn
         shape = (len(tiles), self.suffix + self.window * h * w, attn.heads, attn.dim_head)
         self._k = self._v = None
-        self._k = [torch.empty(shape, dtype=dtype, device=z.device) for _ in self.decoder.transformer_blocks]
-        self._v = [torch.empty(shape, dtype=dtype, device=z.device) for _ in self.decoder.transformer_blocks]
+        self._k = [
+            torch.empty(shape, dtype=dtype, device=z.device)
+            for _ in self.decoder.transformer_blocks
+        ]
+        self._v = [
+            torch.empty(shape, dtype=dtype, device=z.device)
+            for _ in self.decoder.transformer_blocks
+        ]
         self._rope_cache = {}
         return {
             "latent": (int(z.shape[-2]), int(z.shape[-1])),
@@ -298,17 +355,21 @@ class StreamingDecoder:
         }
 
     def _rope_of(self, fresh: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
-        """cos, sin for the fresh slots followed by the suffix tokens, whose positions are all zero."""
+        """Return cos and sin for fresh slots followed by zero-position suffix tokens."""
         key = tuple(fresh)
         if key not in self._rope_cache:
             hw, tail = self._plan["hw"], self.window * self._plan["hw"]
             self._rope_cache[key] = tuple(
-                torch.cat([table[:, s * hw : (s + 1) * hw] for s in fresh] + [table[:, tail:]], dim=1)
+                torch.cat(
+                    [table[:, s * hw : (s + 1) * hw] for s in fresh] + [table[:, tail:]], dim=1
+                )
                 for table in (self._plan["cos"], self._plan["sin"])
             )
         return self._rope_cache[key]
 
-    def _layers(self, span: slice, z: torch.Tensor, fresh: list[int], slot: int, rope) -> torch.Tensor:
+    def _layers(
+        self, span: slice, z: torch.Tensor, fresh: list[int], slot: int, rope
+    ) -> torch.Tensor:
         decoder = self.decoder
         plan = self._plan
         hw = plan["hw"]
@@ -424,7 +485,10 @@ class StreamingDecoder:
     def _blend(self, tiles: torch.Tensor) -> torch.Tensor:
         plan = self._plan
         cols = plan["cols"]
-        rows = [[tiles[i * cols + j : i * cols + j + 1] for j in range(cols)] for i in range(plan["rows"])]
+        rows = [
+            [tiles[i * cols + j : i * cols + j + 1] for j in range(cols)]
+            for i in range(plan["rows"])
+        ]
         result_rows = []
         for i, row in enumerate(rows):
             result_row = []
@@ -444,7 +508,9 @@ class StreamingDecoder:
     def _table(self, name: str, device: torch.device) -> dict:
         if name not in self._device_tables:
             table = self.first_table if name == "first" else self.steady_table
-            self._device_tables[name] = {k: v.to(device) if torch.is_tensor(v) else v for k, v in table.items()}
+            self._device_tables[name] = {
+                k: v.to(device) if torch.is_tensor(v) else v for k, v in table.items()
+            }
         return self._device_tables[name]
 
     def _compensate(self, index: int, slot: int, out: torch.Tensor) -> torch.Tensor:

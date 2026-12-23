@@ -970,10 +970,7 @@ def validate_h3_config(config: Mapping[str, Any]) -> H3RunContract:
             if action == "train" and not (event_enabled(config) or memory_enabled(config)):
                 initialization = _mapping(_mapping(config, "checkpoint"), "initialization")
                 has_ema_init = (
-                    long_enabled
-                    and audio_enabled
-                    and stage == "stage2"
-                    and "ema" in initialization
+                    long_enabled and audio_enabled and stage == "stage2" and "ema" in initialization
                 )
                 expected_roles = (
                     {"student", "teacher", "critic", "ema"}

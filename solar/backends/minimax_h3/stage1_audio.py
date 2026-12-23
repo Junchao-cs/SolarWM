@@ -496,9 +496,10 @@ class H3JointStage1Core:
 
             time = torch.rand(9, generator=generator, device=self.device)
             if self.timestep_min_sigma > 0.0 or self.timestep_max_sigma < 1.0:
-                time = self.timestep_min_sigma + (
-                    self.timestep_max_sigma - self.timestep_min_sigma
-                ) * time
+                time = (
+                    self.timestep_min_sigma
+                    + (self.timestep_max_sigma - self.timestep_min_sigma) * time
+                )
             drop_flag = torch.zeros((), device=self.device, dtype=torch.int64)
             if self.inverse_cfg_enabled and self.inverse_cfg_drop_text_prob > 0.0:
                 drop_flag = (
@@ -531,8 +532,7 @@ class H3JointStage1Core:
                     for t, shift in zip(times_tuple, shifts, strict=True)
                 )
                 noisy = tuple(
-                    (1.0 - s) * c + s * n
-                    for s, c, n in zip(sigmas, clean, noise, strict=True)
+                    (1.0 - s) * c + s * n for s, c, n in zip(sigmas, clean, noise, strict=True)
                 )
                 model_times = tuple(1.0 - s for s in sigmas)
                 drop_text = bool(drop_flag.item())

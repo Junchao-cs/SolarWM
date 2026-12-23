@@ -1,21 +1,27 @@
 """Two explicit VAE choices on the DiT GPUs, with isolated compiler settings."""
+
+import time
 from contextlib import contextmanager
 from pathlib import Path
-import time
 
 
 @contextmanager
 def decoder_context(cache, backend):
     import torch
     import torch._inductor.config as config
+
     dynamo = torch._dynamo.config
     name = "recompile_limit" if hasattr(dynamo, "recompile_limit") else "cache_size_limit"
     prior = (config.emulate_precision_casts, getattr(dynamo, name))
     # Legacy Boolean getters lose "none" (inherited) versus "ieee" state.
     # Restore the complete compiler-key state, not just its effective Boolean.
-    precision_owners = (torch.backends, torch.backends.cuda.matmul,
-                        torch.backends.cudnn, torch.backends.cudnn.conv,
-                        torch.backends.cudnn.rnn)
+    precision_owners = (
+        torch.backends,
+        torch.backends.cuda.matmul,
+        torch.backends.cudnn,
+        torch.backends.cudnn.conv,
+        torch.backends.cudnn.rnn,
+    )
     precision = tuple(owner.fp32_precision for owner in precision_owners)
     try:
         config.emulate_precision_casts = backend == "current"
@@ -32,25 +38,27 @@ def decoder_context(cache, backend):
     finally:
         config.emulate_precision_casts, limit = prior
         setattr(dynamo, name, limit)
-        for owner, value in zip(precision_owners, precision):
+        for owner, value in zip(precision_owners, precision, strict=False):
             owner.fp32_precision = value
 
 
 def finite_cpu(value):
     import numpy as np
     import torch
+
     if value.device.type != "cpu":
         raise ValueError("actual CPU output required")
     value = value.detach()
     if value.dtype == torch.bfloat16:
         bits = value.contiguous().view(torch.int16).numpy().view(np.uint16)
-        return not bool(np.any((bits & 0x7f80) == 0x7f80))
+        return not bool(np.any((bits & 0x7F80) == 0x7F80))
     return bool(np.isfinite(value.numpy()).all())
 
 
 class Backends:
     def __init__(self, deployment, model_config, *, device, rank, cache):
         import torch.distributed as dist
+
         self.config, self.model_config = deployment, model_config
         self.device, self.rank, self.cache = device, rank, cache
         self.current_group = dist.new_group(list(range(deployment["vae_ranks"])), backend="nccl")
@@ -60,17 +68,22 @@ class Backends:
 
     def load(self, backend):
         import torch
+
         if backend in self.models:
             return
         with decoder_context(self.cache, backend):
             if backend == "current":
                 from diffusers import AutoencoderKLMiniMaxH3
+
                 from .tile_group import GroupTileDecoder
+
                 decoder = None
                 if self.rank < self.config["vae_ranks"]:
                     vae = AutoencoderKLMiniMaxH3.from_pretrained(
-                        self.model_config["model"]["checkpoint_path"], subfolder="vae",
-                        torch_dtype=torch.float32)
+                        self.model_config["model"]["checkpoint_path"],
+                        subfolder="vae",
+                        torch_dtype=torch.float32,
+                    )
                     vae.eval().requires_grad_(False)
                     # Only these two components participate in decoding.
                     vae.decoder.to(device=self.device, dtype=torch.bfloat16)
@@ -81,13 +94,16 @@ class Backends:
                 from safetensors.torch import load_file
                 from streamrender_h3 import load_config
                 from streamrender_h3.decoder.causal_vit_decoder import CausalViTDecoder
+
                 from .streamrender_tp import TensorParallelCausalViT
+
                 weight = Path(self.config["streamrender_weights"]).resolve(strict=True)
                 model = CausalViTDecoder.from_config(load_config(), chunk=1, cache_latents=4)
                 model.load_state_dict(load_file(str(weight)), strict=True, assign=True)
                 model.to(self.device).eval().requires_grad_(False)
-                self.models[backend] = TensorParallelCausalViT(model, 48, 84,
-                    cuda_graph=True, variant="fused_split_head")
+                self.models[backend] = TensorParallelCausalViT(
+                    model, 48, 84, cuda_graph=True, variant="fused_split_head"
+                )
             else:
                 raise ValueError("unsupported decoder")
 
@@ -105,6 +121,7 @@ class Backends:
     def push(self, index, latent, on_piece):
         import torch
         import torch.distributed as dist
+
         if self.backend is None or index != self.next_chunk:
             raise RuntimeError("decoder request reordered")
         decoder = self.models[self.backend]
@@ -115,7 +132,7 @@ class Backends:
             dist.broadcast(latent, src=0)
             if decoder is not None:
                 for offset in range(5):
-                    z = latent[:, :, offset:offset + 1]
+                    z = latent[:, :, offset : offset + 1]
                     if self.backend == "streamrender":
                         output = decoder.decode_chunk(z.transpose(1, 2).contiguous())
                     else:
@@ -127,7 +144,9 @@ class Backends:
                         expected = (1, 3, 1 if offset == 0 else 4, 768, 1344)
                         if tuple(output.shape) != expected:
                             raise RuntimeError("decoder frame geometry differs")
-                        cpu = torch.empty(expected, dtype=output.dtype, device="cpu", pin_memory=True)
+                        cpu = torch.empty(
+                            expected, dtype=output.dtype, device="cpu", pin_memory=True
+                        )
                         cpu.copy_(output, non_blocking=True)
                         torch.cuda.current_stream(self.device).synchronize()
                         if not finite_cpu(cpu):

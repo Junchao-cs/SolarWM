@@ -1,14 +1,14 @@
 """Load scene images and prompts from the canonical SolarWM examples."""
-from pathlib import Path
+
 import re
+from pathlib import Path
 
 
 def bundled_cases(directory=None):
     if directory is None:
         root = Path(__file__).resolve().parents[3]
         checkout_examples = root / "examples" / "solar_wm"
-        directory = (checkout_examples if checkout_examples.is_dir()
-                     else root / "solar" / "examples")
+        directory = checkout_examples if checkout_examples.is_dir() else root / "solar" / "examples"
     directory = Path(directory).resolve(strict=True)
     cases = {}
     for folder in sorted(directory.iterdir(), key=lambda path: (path.name != "snow", path.name)):
@@ -19,8 +19,9 @@ def bundled_cases(directory=None):
             raise ValueError("invalid example scene id: " + identity)
         image = (folder / "first.png").resolve(strict=True)
         prompt_file = (folder / "prompt.txt").resolve(strict=True)
-        if not all(path.is_relative_to(directory) and path.is_file()
-                   for path in (image, prompt_file)):
+        if not all(
+            path.is_relative_to(directory) and path.is_file() for path in (image, prompt_file)
+        ):
             raise ValueError("example files must stay within the examples directory: " + identity)
         prompt = prompt_file.read_text(encoding="utf-8").strip()
         if not prompt:

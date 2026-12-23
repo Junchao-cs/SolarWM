@@ -705,10 +705,17 @@ def routed_history_attention(
             active_counts_q = counts_q.index_select(0, active_buckets)
 
             cand_lengths = [ck.shape[1] for ck in cand_k]
-            all_k_blocks = torch.cat(
-                [ck.permute(0, 2, 1, 3).reshape(bsz * heads, ck.shape[1], dim) for ck in cand_k],
-                dim=0,
-            ) if len(set(cand_lengths)) == 1 else None
+            all_k_blocks = (
+                torch.cat(
+                    [
+                        ck.permute(0, 2, 1, 3).reshape(bsz * heads, ck.shape[1], dim)
+                        for ck in cand_k
+                    ],
+                    dim=0,
+                )
+                if len(set(cand_lengths)) == 1
+                else None
+            )
 
             if all_k_blocks is not None:
                 L_const = cand_lengths[0]

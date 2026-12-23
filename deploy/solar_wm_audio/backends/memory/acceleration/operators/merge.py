@@ -1,19 +1,25 @@
 """Fuse both main-block deltas before rounding the original H3 weight once."""
+
 import torch
 
+from solar.backends.minimax_h3.lora import H3_LORA_SUFFIXES
 from solar.backends.minimax_h3.memory_audio_weights import verify_audio_memory
 from solar.backends.minimax_h3.memory_contract import RETRIEVAL_REVISION
-from solar.backends.minimax_h3.stage2_validation import load_adapter_pairs, merge_stage2_matrix
 from solar.backends.minimax_h3.source_length_cache import file_sha256
-from solar.backends.minimax_h3.lora import H3_LORA_SUFFIXES
+from solar.backends.minimax_h3.stage2_validation import load_adapter_pairs, merge_stage2_matrix
+
 from ..compile.projections import check_adapters
 
 
 def fuse(layer, stage, memory, method, witness):
     base = layer.get_base_layer()
     weight = base.weight
-    if (type(base) is not torch.nn.Linear or layer.fan_in_fan_out or
-            layer.use_dora.get("default", False) or weight.requires_grad):
+    if (
+        type(base) is not torch.nn.Linear
+        or layer.fan_in_fan_out
+        or layer.use_dora.get("default", False)
+        or weight.requires_grad
+    ):
         raise ValueError("Expected frozen main linear")
     factors = []
     for a, b in (stage, memory):
@@ -35,8 +41,15 @@ def fuse(layer, stage, memory, method, witness):
         accum.addmm_(mb[rows], ma)
         weight[rows].copy_(accum)
         if start == 0 and witness is not None:
-            witness.append(torch.stack(((half != weight[rows]).sum(), (twice != weight[rows]).sum(),
-                                        half.new_tensor(half.numel(), dtype=torch.long))))
+            witness.append(
+                torch.stack(
+                    (
+                        (half != weight[rows]).sum(),
+                        (twice != weight[rows]).sum(),
+                        half.new_tensor(half.numel(), dtype=torch.long),
+                    )
+                )
+            )
     if not torch.isfinite(weight).all():
         raise FloatingPointError("Nonfinite merged weight")
     return base
@@ -52,8 +65,9 @@ def load_fused(config, lora, method):
     sgf = load_adapter_pairs(stage2, lora)
     mem = load_adapter_pairs(memory, lora)
     main = {f"transformer_blocks.{i}.{path}" for i in range(50) for path in H3_LORA_SUFFIXES}
-    refiners = {f"token_refiner.refiner_blocks.{i}.{path}" for i in range(2)
-                for path in H3_LORA_SUFFIXES}
+    refiners = {
+        f"token_refiner.refiner_blocks.{i}.{path}" for i in range(2) for path in H3_LORA_SUFFIXES
+    }
     if set(sgf) != main | refiners or set(mem) != set(sgf) or len(main) != 300:
         raise ValueError("Unexpected AV LoRA targets")
     if len({base.get_submodule(key).weight.data_ptr() for key in sgf}) != 312:
@@ -81,9 +95,15 @@ def load_fused(config, lora, method):
     if not (evidence[:, 0] > 0).all():
         raise ValueError("Missing Memory contribution to a main projection")
     if torch.distributed.get_rank() == 0:
-        print("fusion", method, len(witness), "main, first 256 rows per layer:",
-              "changed from SGF, changed from twice-rounded, total",
-              evidence.sum(0).tolist(), flush=True)
+        print(
+            "fusion",
+            method,
+            len(witness),
+            "main, first 256 rows per layer:",
+            "changed from SGF, changed from twice-rounded, total",
+            evidence.sum(0).tolist(),
+            flush=True,
+        )
 
     spec = config["inference"]["memory"]
     identity = dict(

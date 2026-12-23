@@ -160,9 +160,7 @@ class H3Stage0p5Core:
             if not (0.0 <= self.inverse_cfg_drop_text_prob < 1.0):
                 raise ValueError("inverse_cfg_drop_text_prob must lie in [0, 1)")
             if self.inverse_cfg_uncond_mode not in {"image_only", "cached_empty"}:
-                raise ValueError(
-                    "inverse_cfg_uncond_mode must be 'image_only' or 'cached_empty'"
-                )
+                raise ValueError("inverse_cfg_uncond_mode must be 'image_only' or 'cached_empty'")
             if self.inverse_cfg_uncond_mode == "cached_empty" and (
                 self.uncond_prompt_embeds is None or self.uncond_text_token_tags is None
             ):
@@ -267,9 +265,10 @@ class H3Stage0p5Core:
                 (), generator=generator, device=self.device, dtype=torch.float32
             )
             if self.timestep_min_sigma > 0.0 or self.timestep_max_sigma < 1.0:
-                base_sigma = self.timestep_min_sigma + (
-                    self.timestep_max_sigma - self.timestep_min_sigma
-                ) * base_sigma
+                base_sigma = (
+                    self.timestep_min_sigma
+                    + (self.timestep_max_sigma - self.timestep_min_sigma) * base_sigma
+                )
             video_t = self._shift_base_sigma(base_sigma, shift=self.video_timestep_shift)
             audio_t = self._shift_base_sigma(base_sigma, shift=self.audio_timestep_shift)
             return video_t, audio_t
@@ -596,12 +595,8 @@ class H3Stage0p5Core:
                 broadcast_sp_tensor(value)
         anchor_t = self.keyframe_noise_augmentation
         anchor_rows = patchify_video(anchor_t * anchor + (1.0 - anchor_t) * anchor_noise)
-        video_schedule = make_shifted_schedule(
-            num_inference_steps, shift=self.video_timestep_shift
-        )
-        audio_schedule = make_shifted_schedule(
-            num_inference_steps, shift=self.audio_timestep_shift
-        )
+        video_schedule = make_shifted_schedule(num_inference_steps, shift=self.video_timestep_shift)
+        audio_schedule = make_shifted_schedule(num_inference_steps, shift=self.audio_timestep_shift)
         current_audio = audio_noise.clone() if self.audio_enabled else None
         with torch.no_grad():
             for index, (video_time, audio_time) in enumerate(

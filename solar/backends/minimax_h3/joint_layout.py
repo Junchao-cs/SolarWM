@@ -134,9 +134,7 @@ def _attention_plan(
     for seg_idx, (start, stop) in enumerate(runs):
         role, chunk = int(roles[start]), int(chunks[start])
         use_routing = (
-            history_routing_top_k is not None
-            and role == NOISY
-            and chunk > history_routing_top_k
+            history_routing_top_k is not None and role == NOISY and chunk > history_routing_top_k
         )
         spans: list[tuple[int, int]] = []
         cand_spans: list[tuple[int, int]] = []

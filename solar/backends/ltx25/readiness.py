@@ -304,9 +304,9 @@ def _asset_checks(config: Mapping[str, Any], action: str, input_mode: str) -> li
             controls.append(("test_index", "controls.test_index"))
         if input_mode == "preencoded":
             controls.append(("completion_marker", "controls.completion_marker"))
-        for field, name in controls:
+        for index_field, name in controls:
             try:
-                control_path = resolve_index_path(data, field)
+                control_path = resolve_index_path(data, index_field)
             except Exception as exc:
                 checks.append(
                     ReadinessCheck(

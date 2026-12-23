@@ -1,15 +1,17 @@
 """Load Stage2, then the separate AV Memory delta following the native pipeline."""
+
 import numpy as np
 import torch
+
 from ...standard.runtime.engine import inputs as joint_inputs
 
 
 def load(cfg, device, fusion):
     from solar.backends.minimax_h3.lora import inject_h3_lora
+    from solar.backends.minimax_h3.memory_audio_weights import load_audio_memory
     from solar.backends.minimax_h3.optional import load_transformer
     from solar.backends.minimax_h3.runtime import _base_model_load_receipt
     from solar.backends.minimax_h3.stage_scope import set_stage
-    from solar.backends.minimax_h3.memory_audio_weights import load_audio_memory
 
     set_stage("stage2")
     mc = cfg["model"]
@@ -21,6 +23,7 @@ def load(cfg, device, fusion):
         _, identity = load_audio_memory(cfg, lora)
     else:
         from ..acceleration.operators.merge import load_fused
+
         model.eval().requires_grad_(False)
         _, identity = load_fused(cfg, lora, fusion)
     copies = [None] * torch.distributed.get_world_size()
@@ -39,6 +42,11 @@ def inputs(path, chunks, generator, device, step):
     intrinsics = wan_fixed_intrinsics_like(src.intrinsics[0, 1:].cpu().numpy()).copy()
     poses = np.linalg.inv(src.views[0, 1:].cpu().numpy().astype(np.float64))
     k = torch.from_numpy(intrinsics).float()
-    return OnlineMemoryInputs(src.prompt, src.tags, src.anchor, src.views,
-                              torch.cat((k[:1], k))[None].to(device),
-                              memory=OnlineMemory(poses, intrinsics, sink_latents=3))
+    return OnlineMemoryInputs(
+        src.prompt,
+        src.tags,
+        src.anchor,
+        src.views,
+        torch.cat((k[:1], k))[None].to(device),
+        memory=OnlineMemory(poses, intrinsics, sink_latents=3),
+    )

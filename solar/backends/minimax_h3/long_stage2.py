@@ -184,7 +184,9 @@ def validate_long_stage2_config(config: Mapping[str, Any]) -> bool:
                 "Condition-only Long Stage2 requires train.gt_prefix_prob == 0.0"
             )
         _validate_weights_map(long_cfg.get("domain_weights", {}), "data.long.domain_weights")
-        _validate_magnitude_map(long_cfg.get("domain_camera_max_magnitude", {}), "data.long.domain_camera_max_magnitude")
+        _validate_magnitude_map(
+            long_cfg.get("domain_camera_max_magnitude", {}), "data.long.domain_camera_max_magnitude"
+        )
         sources = long_cfg.get("sources", [])
         if not isinstance(sources, Sequence) or isinstance(sources, (str, bytes)):
             raise ConfigurationError("data.long.sources must be a list")
@@ -315,7 +317,8 @@ def validate_long_stage2_config(config: Mapping[str, Any]) -> bool:
                 bad_modes = set(pw) - set(DEFAULT_PROCEDURAL_WEIGHTS)
                 if bad_modes:
                     raise ConfigurationError(
-                        f"Unsupported data.long.palindrome.procedural_weights modes: {sorted(bad_modes)}"
+                        "Unsupported data.long.palindrome.procedural_weights modes: "
+                        f"{sorted(bad_modes)}"
                     )
 
     if rollout_on:
@@ -602,7 +605,6 @@ def _smooth_waypoint_curve(
     dwell_range: tuple[int, int] = (0, 0),
     ease_range: tuple[int, int] = (4, 10),
 ) -> np.ndarray:
-    dims = waypoints.shape[1]
     if total_frames <= 1 or len(waypoints) <= 1:
         return np.repeat(waypoints[:1], max(1, total_frames), axis=0)
     n_legs = len(waypoints) - 1
@@ -617,7 +619,7 @@ def _smooth_waypoint_curve(
         dwells = [0] * n_legs
         avail = max(n_legs, total_frames - 1)
     raw_durs = seg_weights / seg_weights.sum() * avail
-    durs = [max(2, int(round(d))) for d in raw_durs]
+    durs = [max(2, round(d)) for d in raw_durs]
     diff = (total_frames - 1 - sum(dwells)) - sum(durs)
     idx_max = int(np.argmax(durs))
     durs[idx_max] = max(2, durs[idx_max] + diff)
@@ -684,34 +686,55 @@ def _sample_procedural_c2w(
     if mode == "far_zigzag_progress":
         total_z = rng.uniform(6.0, 26.0)
         z_base = np.concatenate(([0.0], _smooth_ramp(0.0, total_z, target_frames - 1, w_hi, w_hi)))
-        z_mod = 1.0 + rng.uniform(-0.18, 0.18) * env * np.sin(2.0 * math.pi * rng.uniform(1.0, 2.5) * tau)
+        z_mod = 1.0 + rng.uniform(-0.18, 0.18) * env * np.sin(
+            2.0 * math.pi * rng.uniform(1.0, 2.5) * tau
+        )
         dz = np.maximum(0.0, np.diff(z_base) * z_mod[1:])
         pos[1:, 2] = np.cumsum(dz) * (total_z / max(float(dz.sum()), 1e-6))
         amp_x = rng.uniform(1.0, 4.5) * rng.choice((-1.0, 1.0))
         freq_x = rng.uniform(1.5, 3.5)
         bias = rng.uniform(0.25, 0.75)
-        pos[:, 0] = amp_x * env * (
-            bias * 0.5 * (1.0 - np.cos(2.0 * math.pi * freq_x * tau))
-            + (1.0 - bias) * np.sin(2.0 * math.pi * freq_x * tau)
+        pos[:, 0] = (
+            amp_x
+            * env
+            * (
+                bias * 0.5 * (1.0 - np.cos(2.0 * math.pi * freq_x * tau))
+                + (1.0 - bias) * np.sin(2.0 * math.pi * freq_x * tau)
+            )
         )
-        pos[:, 1] = rng.uniform(-0.2, 0.2) * env * np.sin(2.0 * math.pi * rng.uniform(1.0, 2.5) * tau)
+        pos[:, 1] = (
+            rng.uniform(-0.2, 0.2) * env * np.sin(2.0 * math.pi * rng.uniform(1.0, 2.5) * tau)
+        )
         if rng.random() < 0.5:
             amp_yaw = math.radians(rng.uniform(10.0, 32.0)) * rng.choice((-1.0, 1.0))
             yaw = amp_yaw * env * np.sin(2.0 * math.pi * rng.uniform(1.0, 2.5) * tau)
-            pitch = math.radians(rng.uniform(-4.0, 4.0)) * env * np.sin(2.0 * math.pi * rng.uniform(0.8, 2.0) * tau)
+            pitch = (
+                math.radians(rng.uniform(-4.0, 4.0))
+                * env
+                * np.sin(2.0 * math.pi * rng.uniform(0.8, 2.0) * tau)
+            )
 
     elif mode == "far_rise_explore":
         total_z = rng.uniform(5.0, 24.0)
         pos[1:, 2] = _smooth_ramp(0.0, total_z, target_frames - 1, w_hi, w_hi)
         drift_x = rng.uniform(1.0, 5.5) * rng.choice((-1.0, 1.0))
         pos[1:, 0] = _smooth_ramp(0.0, drift_x, target_frames - 1, w_hi, w_hi)
-        pos[:, 0] += rng.uniform(0.4, 2.0) * env * np.sin(2.0 * math.pi * rng.uniform(1.0, 2.5) * tau)
+        pos[:, 0] += (
+            rng.uniform(0.4, 2.0) * env * np.sin(2.0 * math.pi * rng.uniform(1.0, 2.5) * tau)
+        )
         rise_h = rng.uniform(0.4, 1.8)
-        pos[:, 1] = -rise_h * env * np.sin(math.pi * rng.uniform(0.8, 2.0) * tau) + rng.uniform(-0.3, 0.3) * env * tau
+        pos[:, 1] = (
+            -rise_h * env * np.sin(math.pi * rng.uniform(0.8, 2.0) * tau)
+            + rng.uniform(-0.3, 0.3) * env * tau
+        )
         amp_yaw = math.radians(rng.uniform(18.0, 42.0)) * rng.choice((-1.0, 1.0))
-        yaw = amp_yaw * env * (
-            0.65 * np.sin(2.0 * math.pi * rng.uniform(0.8, 1.8) * tau)
-            + 0.35 * np.sin(2.0 * math.pi * rng.uniform(1.8, 3.2) * tau)
+        yaw = (
+            amp_yaw
+            * env
+            * (
+                0.65 * np.sin(2.0 * math.pi * rng.uniform(0.8, 1.8) * tau)
+                + 0.35 * np.sin(2.0 * math.pi * rng.uniform(1.8, 3.2) * tau)
+            )
         )
         amp_pitch = math.radians(rng.uniform(4.0, 11.0)) * rng.choice((-1.0, 1.0))
         pitch = amp_pitch * env * np.sin(2.0 * math.pi * rng.uniform(0.7, 2.0) * tau)
@@ -727,17 +750,27 @@ def _sample_procedural_c2w(
         )
         heading = np.clip(heading, math.radians(-52.0), math.radians(52.0))
         mean_v = rng.uniform(0.03, 0.13)
-        speed = mean_v * env * (
-            1.0 + rng.uniform(-0.3, 0.3) * np.sin(2.0 * math.pi * rng.uniform(0.8, 2.2) * tau)
+        speed = (
+            mean_v
+            * env
+            * (1.0 + rng.uniform(-0.3, 0.3) * np.sin(2.0 * math.pi * rng.uniform(0.8, 2.2) * tau))
         )
         speed = np.maximum(0.005 * env, speed)
         pos[1:, 0] = np.cumsum(speed[1:] * np.sin(heading[1:]))
         pos[1:, 2] = np.cumsum(speed[1:] * np.cos(heading[1:]))
         pos[:, 1] = rng.uniform(-1.2, 1.2) * env * (0.5 * (1.0 - np.cos(math.pi * tau)))
         follow = rng.uniform(0.55, 1.0)
-        gaze_off = math.radians(rng.uniform(-12.0, 12.0)) * env * np.sin(2.0 * math.pi * rng.uniform(0.8, 2.0) * tau)
+        gaze_off = (
+            math.radians(rng.uniform(-12.0, 12.0))
+            * env
+            * np.sin(2.0 * math.pi * rng.uniform(0.8, 2.0) * tau)
+        )
         yaw = np.clip(follow * heading + gaze_off, math.radians(-55.0), math.radians(55.0))
-        pitch = math.radians(rng.uniform(-3.5, 3.5)) * env * np.sin(2.0 * math.pi * rng.uniform(0.8, 1.8) * tau)
+        pitch = (
+            math.radians(rng.uniform(-3.5, 3.5))
+            * env
+            * np.sin(2.0 * math.pi * rng.uniform(0.8, 1.8) * tau)
+        )
 
     elif mode == "rectangle_revisit":
         rx = rng.uniform(0.8, 2.4) * rng.choice((-1.0, 1.0))
@@ -747,57 +780,85 @@ def _sample_procedural_c2w(
         wps = [np.array([0.0, 0.0, 0.0])]
         for _ in range(n_loops):
             if shape_kind == "rect":
-                wps.extend([
-                    np.array([rx, 0.0, 0.0]),
-                    np.array([rx, 0.0, rz]),
-                    np.array([-rx * 0.6, 0.0, rz]),
-                    np.array([-rx * 0.6, 0.0, -rz * 0.35]),
-                    np.array([0.0, 0.0, 0.0]),
-                ])
+                wps.extend(
+                    [
+                        np.array([rx, 0.0, 0.0]),
+                        np.array([rx, 0.0, rz]),
+                        np.array([-rx * 0.6, 0.0, rz]),
+                        np.array([-rx * 0.6, 0.0, -rz * 0.35]),
+                        np.array([0.0, 0.0, 0.0]),
+                    ]
+                )
             elif shape_kind == "figure8":
-                wps.extend([
-                    np.array([rx, 0.0, rz * 0.7]),
-                    np.array([0.0, 0.0, rz]),
-                    np.array([-rx, 0.0, rz * 0.3]),
-                    np.array([0.0, 0.0, 0.0]),
-                ])
+                wps.extend(
+                    [
+                        np.array([rx, 0.0, rz * 0.7]),
+                        np.array([0.0, 0.0, rz]),
+                        np.array([-rx, 0.0, rz * 0.3]),
+                        np.array([0.0, 0.0, 0.0]),
+                    ]
+                )
             else:
-                wps.extend([
-                    np.array([rx, 0.0, rz * 0.5]),
-                    np.array([0.0, 0.0, rz]),
-                    np.array([-rx, 0.0, rz * 0.5]),
-                    np.array([0.0, 0.0, 0.0]),
-                ])
+                wps.extend(
+                    [
+                        np.array([rx, 0.0, rz * 0.5]),
+                        np.array([0.0, 0.0, rz]),
+                        np.array([-rx, 0.0, rz * 0.5]),
+                        np.array([0.0, 0.0, 0.0]),
+                    ]
+                )
         pos = _smooth_waypoint_curve(
             np.stack(wps, axis=0), target_frames, rng=rng, dwell_range=(2, 6), ease_range=ease_rng
         )
         if rng.random() < 0.5:
-            yaw = math.radians(rng.uniform(6.0, 16.0)) * env * np.sin(2.0 * math.pi * rng.uniform(1.0, 2.5) * tau)
-            pitch = math.radians(rng.uniform(-4.0, 4.0)) * env * np.sin(2.0 * math.pi * rng.uniform(0.8, 2.0) * tau)
+            yaw = (
+                math.radians(rng.uniform(6.0, 16.0))
+                * env
+                * np.sin(2.0 * math.pi * rng.uniform(1.0, 2.5) * tau)
+            )
+            pitch = (
+                math.radians(rng.uniform(-4.0, 4.0))
+                * env
+                * np.sin(2.0 * math.pi * rng.uniform(0.8, 2.0) * tau)
+            )
 
     elif mode == "explore_rise_revisit":
         n_pts = rng.randint(5, 7)
         wps = [np.array([0.0, 0.0, 0.0])]
         for idx in range(1, n_pts):
             if idx in {n_pts // 2, n_pts - 1}:
-                wps.append(np.array([rng.uniform(-0.3, 0.3), rng.uniform(-0.2, 0.1), rng.uniform(-0.2, 0.4)]))
+                wps.append(
+                    np.array(
+                        [rng.uniform(-0.3, 0.3), rng.uniform(-0.2, 0.1), rng.uniform(-0.2, 0.4)]
+                    )
+                )
             else:
                 wps.append(
-                    np.array([
-                        rng.uniform(-2.4, 2.4),
-                        rng.uniform(-1.1, 0.6),
-                        rng.uniform(-0.8, 4.2),
-                    ])
+                    np.array(
+                        [
+                            rng.uniform(-2.4, 2.4),
+                            rng.uniform(-1.1, 0.6),
+                            rng.uniform(-0.8, 4.2),
+                        ]
+                    )
                 )
         pos = _smooth_waypoint_curve(
             np.stack(wps, axis=0), target_frames, rng=rng, dwell_range=(1, 5), ease_range=ease_rng
         )
-        yaw = math.radians(rng.uniform(18.0, 45.0)) * rng.choice((-1.0, 1.0)) * env * (
-            0.6 * np.sin(2.0 * math.pi * rng.uniform(0.9, 2.0) * tau)
-            + 0.4 * np.sin(2.0 * math.pi * rng.uniform(2.0, 3.2) * tau)
+        yaw = (
+            math.radians(rng.uniform(18.0, 45.0))
+            * rng.choice((-1.0, 1.0))
+            * env
+            * (
+                0.6 * np.sin(2.0 * math.pi * rng.uniform(0.9, 2.0) * tau)
+                + 0.4 * np.sin(2.0 * math.pi * rng.uniform(2.0, 3.2) * tau)
+            )
         )
-        pitch = math.radians(rng.uniform(5.0, 12.0)) * rng.choice((-1.0, 1.0)) * env * np.sin(
-            2.0 * math.pi * rng.uniform(0.8, 2.2) * tau
+        pitch = (
+            math.radians(rng.uniform(5.0, 12.0))
+            * rng.choice((-1.0, 1.0))
+            * env
+            * np.sin(2.0 * math.pi * rng.uniform(0.8, 2.2) * tau)
         )
 
     elif mode == "random_forward_wander":
@@ -806,9 +867,22 @@ def _sample_procedural_c2w(
         vx = np.zeros((target_frames,), dtype=np.float64)
         vy = np.zeros((target_frames,), dtype=np.float64)
         for k in range(1, 5):
-            vz += rng.uniform(-0.45, 0.45) * mean_vz * np.sin(2.0 * math.pi * k * tau + rng.uniform(0.0, 2.0 * math.pi)) / k
-            vx += rng.uniform(-0.045, 0.045) * np.sin(2.0 * math.pi * k * tau + rng.uniform(0.0, 2.0 * math.pi)) / k
-            vy += rng.uniform(-0.012, 0.012) * np.sin(2.0 * math.pi * k * tau + rng.uniform(0.0, 2.0 * math.pi)) / k
+            vz += (
+                rng.uniform(-0.45, 0.45)
+                * mean_vz
+                * np.sin(2.0 * math.pi * k * tau + rng.uniform(0.0, 2.0 * math.pi))
+                / k
+            )
+            vx += (
+                rng.uniform(-0.045, 0.045)
+                * np.sin(2.0 * math.pi * k * tau + rng.uniform(0.0, 2.0 * math.pi))
+                / k
+            )
+            vy += (
+                rng.uniform(-0.012, 0.012)
+                * np.sin(2.0 * math.pi * k * tau + rng.uniform(0.0, 2.0 * math.pi))
+                / k
+            )
         # Optional brief slowdown / hesitation dips while keeping net forward progress
         for _ in range(rng.randint(0, 2)):
             center = rng.uniform(0.2, 0.85)
@@ -827,14 +901,24 @@ def _sample_procedural_c2w(
         raw_yaw = np.zeros((target_frames,), dtype=np.float64)
         raw_pitch = np.zeros((target_frames,), dtype=np.float64)
         for k in range(1, 4):
-            raw_yaw += rng.uniform(-1.0, 1.0) * np.sin(2.0 * math.pi * k * tau + rng.uniform(0.0, 2.0 * math.pi)) / k
-            raw_pitch += rng.uniform(-1.0, 1.0) * np.sin(2.0 * math.pi * k * tau + rng.uniform(0.0, 2.0 * math.pi)) / k
+            raw_yaw += (
+                rng.uniform(-1.0, 1.0)
+                * np.sin(2.0 * math.pi * k * tau + rng.uniform(0.0, 2.0 * math.pi))
+                / k
+            )
+            raw_pitch += (
+                rng.uniform(-1.0, 1.0)
+                * np.sin(2.0 * math.pi * k * tau + rng.uniform(0.0, 2.0 * math.pi))
+                / k
+            )
         raw_yaw = (raw_yaw - raw_yaw[0]) * env
         raw_pitch = (raw_pitch - raw_pitch[0]) * env
         if np.max(np.abs(raw_yaw)) > 1e-6:
             yaw = raw_yaw * (math.radians(rng.uniform(10.0, 35.0)) / float(np.max(np.abs(raw_yaw))))
         if np.max(np.abs(raw_pitch)) > 1e-6:
-            pitch = raw_pitch * (math.radians(rng.uniform(2.0, 8.0)) / float(np.max(np.abs(raw_pitch))))
+            pitch = raw_pitch * (
+                math.radians(rng.uniform(2.0, 8.0)) / float(np.max(np.abs(raw_pitch)))
+            )
 
     else:  # static_or_slow_creep
         if rng.random() < 0.5:
@@ -853,8 +937,16 @@ def _sample_procedural_c2w(
             total_z = rng.uniform(0.6, 3.0)
             pos[1:, 2] = _smooth_ramp(0.0, total_z, target_frames - 1, w_hi, w_hi)
             if rng.random() < 0.5:
-                pos[:, 0] = rng.uniform(-0.25, 0.25) * env * np.sin(2.0 * math.pi * rng.uniform(0.5, 1.5) * tau)
-                yaw = math.radians(rng.uniform(-4.0, 4.0)) * env * np.sin(2.0 * math.pi * rng.uniform(0.5, 1.5) * tau)
+                pos[:, 0] = (
+                    rng.uniform(-0.25, 0.25)
+                    * env
+                    * np.sin(2.0 * math.pi * rng.uniform(0.5, 1.5) * tau)
+                )
+                yaw = (
+                    math.radians(rng.uniform(-4.0, 4.0))
+                    * env
+                    * np.sin(2.0 * math.pi * rng.uniform(0.5, 1.5) * tau)
+                )
 
     # Safety bound on initial 47-latent translation norm (< 16.0)
     init_max = float(np.max(np.linalg.norm(pos[: min(47, target_frames)], axis=-1)))
@@ -913,7 +1005,9 @@ def build_dynamic_palindrome_cameras(
     if n_in < target_latents:
         c2w = _invert_se3(views.to(torch.float64))
         c2w[:, 0] = torch.eye(4, device=device, dtype=torch.float64)
-        rot_steps = _so3_log(torch.matmul(c2w[:, :-1, :3, :3].transpose(-1, -2), c2w[:, 1:, :3, :3]))
+        rot_steps = _so3_log(
+            torch.matmul(c2w[:, :-1, :3, :3].transpose(-1, -2), c2w[:, 1:, :3, :3])
+        )
 
     out_views = []
     out_ks = []
@@ -1020,7 +1114,7 @@ def align_long_h3_camera(
     audit_latents: int = 47,
     max_magnitude: float = 20.0,
 ) -> tuple[Any, Any]:
-    """Align 158f/47l or 957f/282l camera tensors with configurable initial-window magnitude guard."""
+    """Align 158f/47l or 957f/282l camera tensors with an initial-window magnitude guard."""
     import torch
 
     if abs(max_magnitude - 20.0) <= 1e-9 and (
@@ -1147,7 +1241,9 @@ class _SingleConditionSourceStream(H3PreencodedStream):
                 mult = (
                     dp_world
                     if 0 < len(self.rows) < 8 * dp_world
-                    else (math.ceil(total_readers / total_occ) if 0 < total_occ < total_readers else 1)
+                    else (
+                        math.ceil(total_readers / total_occ) if 0 < total_occ < total_readers else 1
+                    )
                 )
                 if mult > 1:
                     self.rows = tuple(
@@ -1517,7 +1613,7 @@ class H3LongStage2Stream:
                     last_exc = exc
                     remaining.remove(pick)
             assert last_exc is not None
-            raise last_exc
+            raise last_exc from None
 
 
 @dataclass

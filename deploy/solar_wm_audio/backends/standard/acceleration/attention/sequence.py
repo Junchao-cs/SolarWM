@@ -1,6 +1,7 @@
 """Batch-one Ulysses: pack the three projections into one exchange."""
-import torch
+
 import torch.distributed as dist
+
 from solar.backends.minimax_h3 import distributed as sp
 
 
@@ -21,8 +22,13 @@ def exchange(send):
         raise RuntimeError("Invalid packed SP send shape")
     recv = send.new_empty((sum(lengths), 3, 7, 128))
     # Use the same explicit split path in both directions, including equal shards.
-    dist.all_to_all_single(recv, send, output_split_sizes=list(lengths),
-                            input_split_sizes=[local] * 8, group=state.sp_group)
+    dist.all_to_all_single(
+        recv,
+        send,
+        output_split_sizes=list(lengths),
+        input_split_sizes=[local] * 8,
+        group=state.sp_group,
+    )
     return recv.transpose(0, 1).contiguous().unsqueeze(1)
 
 

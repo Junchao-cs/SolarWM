@@ -1,5 +1,7 @@
 """Serial graph pieces sharing one pool; no NCCL operation is recorded."""
+
 import torch
+
 from ..attention.sequence import exchange, restore
 
 
@@ -8,8 +10,8 @@ class Tape:
         x, _, _, cos, *_ = slots
         n, rows = x.size(1), len(cos)
         self.buffers = {
-            exchange: (x.new_empty((8*n,3,7,128)), x.new_empty((3,1,rows,7,128))),
-            restore: (x.new_empty((1,rows,7,128)), x.new_empty((1,n,7168))),
+            exchange: (x.new_empty((8 * n, 3, 7, 128)), x.new_empty((3, 1, rows, 7, 128))),
+            restore: (x.new_empty((1, rows, 7, 128)), x.new_empty((1, n, 7168))),
         }
         self.pool = torch.cuda.graph_pool_handle()
         self.pieces = []

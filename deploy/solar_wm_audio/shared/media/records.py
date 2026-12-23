@@ -1,5 +1,5 @@
-from pathlib import Path
 import threading
+from pathlib import Path
 
 SOURCE_FPS = 24
 PREVIEW_FORMATS = {"full": (1344, 768, "native"), "half": (672, 384, "half")}

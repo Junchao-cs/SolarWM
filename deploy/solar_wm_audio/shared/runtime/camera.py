@@ -9,12 +9,11 @@ only then sampled by the normal Wan camera/PRoPE path.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from numbers import Real
-from typing import Iterable, Sequence
 
 import numpy as np
-
 
 ALLOWED_CAMERA_KEYS = frozenset("wasdijkl")
 _CANONICAL_KEY_ORDER = "wasdijkl"
@@ -41,7 +40,7 @@ def parse_action_string(action_string: str) -> list[list[str]]:
 
     if not isinstance(action_string, str):
         raise TypeError("action_string must be a string")
-    normalized = "".join(action_string.replace("，", ",").split())
+    normalized = "".join(action_string.replace("\uff0c", ",").split())
     if not normalized:
         raise ValueError("action_string is empty")
 
@@ -52,9 +51,7 @@ def parse_action_string(action_string: str) -> list[list[str]]:
     expanded: list[list[str]] = []
     for segment in raw_segments:
         if "-" not in segment:
-            raise ValueError(
-                f"invalid segment {segment!r}: expected <keys>-<duration>"
-            )
+            raise ValueError(f"invalid segment {segment!r}: expected <keys>-<duration>")
         keys_text, duration_text = segment.rsplit("-", 1)
         if not duration_text.isdigit() or int(duration_text) <= 0:
             raise ValueError(
@@ -66,9 +63,7 @@ def parse_action_string(action_string: str) -> list[list[str]]:
             keys: list[str] = []
         else:
             if not keys_text:
-                raise ValueError(
-                    f"invalid segment {segment!r}: use 'none' for a neutral step"
-                )
+                raise ValueError(f"invalid segment {segment!r}: use 'none' for a neutral step")
             invalid = sorted(set(keys_text) - ALLOWED_CAMERA_KEYS)
             if invalid:
                 raise ValueError(
@@ -105,9 +100,7 @@ def _normalize_keys(keys: Iterable[str]) -> list[str]:
     normalized_set = {str(key).lower() for key in keys}
     invalid = sorted(normalized_set - ALLOWED_CAMERA_KEYS)
     if invalid:
-        raise ValueError(
-            f"invalid camera key(s) {invalid!r}; allowed keys are w,a,s,d,i,j,k,l"
-        )
+        raise ValueError(f"invalid camera key(s) {invalid!r}; allowed keys are w,a,s,d,i,j,k,l")
     return [key for key in _CANONICAL_KEY_ORDER if key in normalized_set]
 
 
@@ -177,10 +170,7 @@ class KeyboardCameraConfig:
             raise ValueError("frames_per_second must be positive")
         if self.move_speed_per_second < 0:
             raise ValueError("move_speed_per_second must be non-negative")
-        if (
-            self.pitch_speed_degrees_per_second < 0
-            or self.yaw_speed_degrees_per_second < 0
-        ):
+        if self.pitch_speed_degrees_per_second < 0 or self.yaw_speed_degrees_per_second < 0:
             raise ValueError("rotation speeds must be non-negative")
         if self.acceleration_seconds < 0:
             raise ValueError("acceleration_seconds must be non-negative")
@@ -215,9 +205,7 @@ class KeyboardCameraState:
 
         if initial_linear_velocity_local is None:
             initial_linear_velocity_local = np.zeros(3, dtype=np.float64)
-        initial_linear_velocity_local = np.asarray(
-            initial_linear_velocity_local, dtype=np.float64
-        )
+        initial_linear_velocity_local = np.asarray(initial_linear_velocity_local, dtype=np.float64)
         if (
             initial_linear_velocity_local.shape != (3,)
             or not np.isfinite(initial_linear_velocity_local).all()
@@ -231,16 +219,10 @@ class KeyboardCameraState:
             raise ValueError("initial angular speeds must be finite")
 
         self.linear_velocity_local = initial_linear_velocity_local.copy()
-        self.pitch_speed_degrees_per_second = float(
-            initial_pitch_speed_degrees_per_second
-        )
-        self.yaw_speed_degrees_per_second = float(
-            initial_yaw_speed_degrees_per_second
-        )
+        self.pitch_speed_degrees_per_second = float(initial_pitch_speed_degrees_per_second)
+        self.yaw_speed_degrees_per_second = float(initial_yaw_speed_degrees_per_second)
         rotation = self.c2w[:3, :3]
-        self.pitch_rad = math.atan2(
-            -float(rotation[1, 2]), float(rotation[1, 1])
-        )
+        self.pitch_rad = math.atan2(-float(rotation[1, 2]), float(rotation[1, 1]))
 
     def set_move_speed_scale(self, value: float = 1.0) -> float:
         """Change the next frame's target speed, preserving pose and momentum.
@@ -284,20 +266,12 @@ class KeyboardCameraState:
             self.pitch_speed_degrees_per_second = target_pitch_speed
             self.yaw_speed_degrees_per_second = target_yaw_speed
         else:
-            linear_delta = (
-                self.config.move_speed_per_second
-                * dt
-                / self.config.acceleration_seconds
-            )
+            linear_delta = self.config.move_speed_per_second * dt / self.config.acceleration_seconds
             pitch_delta = (
-                self.config.pitch_speed_degrees_per_second
-                * dt
-                / self.config.acceleration_seconds
+                self.config.pitch_speed_degrees_per_second * dt / self.config.acceleration_seconds
             )
             yaw_delta = (
-                self.config.yaw_speed_degrees_per_second
-                * dt
-                / self.config.acceleration_seconds
+                self.config.yaw_speed_degrees_per_second * dt / self.config.acceleration_seconds
             )
             self.linear_velocity_local = _move_towards_vector(
                 self.linear_velocity_local,
@@ -315,9 +289,7 @@ class KeyboardCameraState:
                 yaw_delta,
             )
 
-        pitch_delta_rad = math.radians(
-            self.pitch_speed_degrees_per_second * dt
-        )
+        pitch_delta_rad = math.radians(self.pitch_speed_degrees_per_second * dt)
         yaw_delta_rad = math.radians(self.yaw_speed_degrees_per_second * dt)
         pitch_limit = math.radians(self.config.pitch_limit_degrees)
         proposed_pitch = self.pitch_rad + pitch_delta_rad
@@ -335,9 +307,7 @@ class KeyboardCameraState:
         rotation = self.c2w[:3, :3]
         translation = self.c2w[:3, 3].copy()
         rotation_new = (
-            _rotation_matrix("y", yaw_delta_rad)
-            @ rotation
-            @ _rotation_matrix("x", pitch_delta_rad)
+            _rotation_matrix("y", yaw_delta_rad) @ rotation @ _rotation_matrix("x", pitch_delta_rad)
         )
         if self.config.ground_plane_translation:
             forward = rotation_new[:, 2].copy()
@@ -351,8 +321,7 @@ class KeyboardCameraState:
             if right_norm:
                 right /= right_norm
             world_velocity = (
-                right * self.linear_velocity_local[0]
-                + forward * self.linear_velocity_local[2]
+                right * self.linear_velocity_local[0] + forward * self.linear_velocity_local[2]
             )
         else:
             world_velocity = rotation_new @ self.linear_velocity_local
@@ -388,18 +357,14 @@ def estimate_camera_velocity(
     rotations = tail[:, :3, :3]
     forward = rotations[:, :, 2]
     yaw = np.unwrap(np.arctan2(forward[:, 0], forward[:, 2]))
-    pitch = np.unwrap(
-        np.arctan2(-rotations[:, 1, 2], rotations[:, 1, 1])
-    )
+    pitch = np.unwrap(np.arctan2(-rotations[:, 1, 2], rotations[:, 1, 1]))
     times = np.arange(count, dtype=np.float64) / float(frames_per_second)
     centered = times - times.mean()
     denominator = float(np.dot(centered, centered))
     if denominator == 0.0:
         return local_velocity, 0.0, 0.0
     yaw_speed = math.degrees(float(np.dot(centered, yaw - yaw.mean()) / denominator))
-    pitch_speed = math.degrees(
-        float(np.dot(centered, pitch - pitch.mean()) / denominator)
-    )
+    pitch_speed = math.degrees(float(np.dot(centered, pitch - pitch.mean()) / denominator))
     return local_velocity, pitch_speed, yaw_speed
 
 
@@ -422,9 +387,7 @@ def actions_to_pixel_c2w_trajectory(
         config,
         initial_c2w=initial_c2w,
         initial_linear_velocity_local=initial_linear_velocity_local,
-        initial_pitch_speed_degrees_per_second=(
-            initial_pitch_speed_degrees_per_second
-        ),
+        initial_pitch_speed_degrees_per_second=(initial_pitch_speed_degrees_per_second),
         initial_yaw_speed_degrees_per_second=initial_yaw_speed_degrees_per_second,
     )
     poses = [state.c2w.astype(np.float32, copy=True)] if include_initial_pose else []
@@ -494,16 +457,16 @@ def action_string_to_c2w_trajectory(
 
 __all__ = [
     "ALLOWED_CAMERA_KEYS",
+    "MAX_MOVE_SPEED_SCALE",
+    "MIN_MOVE_SPEED_SCALE",
     "KeyboardCameraConfig",
     "KeyboardCameraState",
-    "MIN_MOVE_SPEED_SCALE",
-    "MAX_MOVE_SPEED_SCALE",
-    "normalize_move_speed_scale",
     "action_string_to_c2w_trajectory",
     "action_string_to_pixel_c2w_trajectory",
     "actions_to_c2w_trajectory",
     "actions_to_pixel_c2w_trajectory",
     "estimate_camera_velocity",
     "fit_action_steps",
+    "normalize_move_speed_scale",
     "parse_action_string",
 ]

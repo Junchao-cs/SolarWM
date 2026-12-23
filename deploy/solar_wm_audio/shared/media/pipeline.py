@@ -1,20 +1,24 @@
 """Bounded CPU processing; every frame reaches the resumable encoded stream."""
+
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .encoder import FragmentedPreviewWriter
-from .archive import Archive
 from ..runtime.cleanup import cleanup
+from .archive import Archive
+from .encoder import FragmentedPreviewWriter
 
 
 class Pipeline:
     def __init__(self, output, *, state, ffmpeg, sequence, resolution):
         self.state, self.resolution = state, resolution
-        self.writer = FragmentedPreviewWriter(Path(output), resolution=resolution,
-            ffmpeg=ffmpeg, sequence=sequence)
+        self.writer = FragmentedPreviewWriter(
+            Path(output), resolution=resolution, ffmpeg=ffmpeg, sequence=sequence
+        )
         try:
-            self.archive = Archive(Path(output).with_name(Path(output).name.replace("-live.mp4", ".mp4")), ffmpeg)
+            self.archive = Archive(
+                Path(output).with_name(Path(output).name.replace("-live.mp4", ".mp4")), ffmpeg
+            )
         except BaseException:
             self.writer.abort()
             raise
@@ -26,12 +30,16 @@ class Pipeline:
     def _encode(self, cpu, first):
         import numpy as np
         from PIL import Image
+
         from .pixels import rgb
+
         for offset in range(cpu.shape[2]):
             array = rgb(cpu[0, :, offset])
             self.archive.append(array)
             if self.resolution == "half":
-                array = np.asarray(Image.fromarray(array).resize((672, 384), Image.Resampling.LANCZOS))
+                array = np.asarray(
+                    Image.fromarray(array).resize((672, 384), Image.Resampling.LANCZOS)
+                )
             self.writer.append_rgb(np.ascontiguousarray(array), first + offset)
             self.state.record_frame(first + offset)
 

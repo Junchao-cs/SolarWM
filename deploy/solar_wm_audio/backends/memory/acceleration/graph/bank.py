@@ -1,4 +1,5 @@
 """Keep graph storage; release only idle allocator segments before a miss."""
+
 import torch
 
 from ....standard.acceleration.graph.bank import Bank

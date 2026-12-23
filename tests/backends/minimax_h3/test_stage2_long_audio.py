@@ -10,6 +10,7 @@ import json
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -907,11 +908,14 @@ def test_small_domain_21_shards_across_16_nodes_128g_never_starves_any_node(tmp_
             stream.close()
 
 
-def test_long_stage2_sparse_camera_valid_substream_never_hangs(tmp_path: Path, monkeypatch: Any) -> None:
+def test_long_stage2_sparse_camera_valid_substream_never_hangs(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import torch
+
     from solar.backends.minimax_h3 import long_stage2 as ls2
     from solar.backends.minimax_h3.artifacts import H3ArtifactBatch, H3CameraFilterError
     from solar.runtime import Topology
-    import torch
 
     shard_dir = tmp_path / "shards"
     shard_dir.mkdir()
@@ -1020,11 +1024,14 @@ def test_long_stage2_sparse_camera_valid_substream_never_hangs(tmp_path: Path, m
             stream.close()
 
 
-def test_long_stage2_all_rejected_substream_falls_back_cleanly(tmp_path: Path, monkeypatch: Any) -> None:
+def test_long_stage2_all_rejected_substream_falls_back_cleanly(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import torch
+
     from solar.backends.minimax_h3 import long_stage2 as ls2
     from solar.backends.minimax_h3.artifacts import H3ArtifactBatch, H3CameraFilterError
     from solar.runtime import Topology
-    import torch
 
     shard_dir = tmp_path / "shards"
     shard_dir.mkdir()
@@ -1134,6 +1141,7 @@ def test_long_stage2_all_rejected_substream_falls_back_cleanly(tmp_path: Path, m
 def test_long_stage2_domain_magnitude_and_low_refresh_trajectories() -> None:
     import pytest
     import torch
+
     from solar.backends.minimax_h3.artifacts import H3CameraFilterError
     from solar.backends.minimax_h3.long_stage2 import (
         align_long_h3_camera,
@@ -1155,7 +1163,9 @@ def test_long_stage2_domain_magnitude_and_low_refresh_trajectories() -> None:
     c2w_95 = torch.eye(4, dtype=torch.float32).unsqueeze(0).repeat(158, 1, 1)
     c2w_95[:, 2, 3] = torch.linspace(0.0, 95.0, 158)
     with pytest.raises(H3CameraFilterError):
-        align_long_h3_camera({"camera_c2w": c2w_95, "camera_K": K}, audit_latents=47, max_magnitude=80.0)
+        align_long_h3_camera(
+            {"camera_c2w": c2w_95, "camera_K": K}, audit_latents=47, max_magnitude=80.0
+        )
 
     # Verify static_prob and slow_forward_prob produce finite, smooth, low-refresh trajectories
     src_views = torch.eye(4, dtype=torch.float32).view(1, 1, 4, 4).repeat(1, 47, 1, 1)
@@ -1227,6 +1237,7 @@ def test_long_stage2_procedural_trajectories_and_ema_split_init(tmp_path: Path) 
     import pytest
     import torch
     from safetensors.torch import save_file
+
     from solar.backends.minimax_h3.ema import H3ShardedEMA
     from solar.backends.minimax_h3.long_stage2 import (
         DEFAULT_PROCEDURAL_WEIGHTS,
@@ -1250,14 +1261,23 @@ def test_long_stage2_procedural_trajectories_and_ema_split_init(tmp_path: Path) 
             "procedural_weights": {mode: 1.0},
         }
         v_out, k_out = build_dynamic_palindrome_cameras(
-            src_282_v, src_282_k, target_latents=282, palindrome_cfg=pal_cfg, deterministic=False, seed=123
+            src_282_v,
+            src_282_k,
+            target_latents=282,
+            palindrome_cfg=pal_cfg,
+            deterministic=False,
+            seed=123,
         )
         assert v_out.shape == (1, 282, 4, 4) and k_out.shape == (1, 282, 3, 3)
         assert bool(torch.isfinite(v_out).all()) and bool(torch.isfinite(k_out).all())
         assert torch.allclose(v_out[0, 0], torch.eye(4), atol=1e-6)
         c2w = _invert_se3(v_out[0].double())
         rot = c2w[:, :3, :3]
-        orth_err = (torch.matmul(rot.transpose(-1, -2), rot) - torch.eye(3, dtype=torch.float64)).abs().max()
+        orth_err = (
+            (torch.matmul(rot.transpose(-1, -2), rot) - torch.eye(3, dtype=torch.float64))
+            .abs()
+            .max()
+        )
         assert float(orth_err) < 1e-5, f"mode={mode} orth_err={orth_err}"
         assert float(torch.linalg.det(rot).min()) > 0.999
         pos = c2w[:, :3, 3]
@@ -1351,8 +1371,14 @@ def test_long_stage2_procedural_trajectories_and_ema_split_init(tmp_path: Path) 
     )
     live_w = torch.full((4, 4), 1.25, dtype=torch.bfloat16)
     ema_w = torch.full((4, 4), 2.75, dtype=torch.bfloat16)
-    save_file({"transformer.blocks.0.attn.lora_A.default.weight": live_w}, str(ckpt / "adapter_model.safetensors"))
-    save_file({"transformer.blocks.0.attn.lora_A.default.weight": ema_w}, str(ckpt / "adapter_model_ema.safetensors"))
+    save_file(
+        {"transformer.blocks.0.attn.lora_A.default.weight": live_w},
+        str(ckpt / "adapter_model.safetensors"),
+    )
+    save_file(
+        {"transformer.blocks.0.attn.lora_A.default.weight": ema_w},
+        str(ckpt / "adapter_model_ema.safetensors"),
+    )
 
     class ToyMod(torch.nn.Module):
         def __init__(self) -> None:

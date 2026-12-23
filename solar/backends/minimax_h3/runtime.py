@@ -801,9 +801,7 @@ class H3TrainingRuntime:
 
             transform = str(self.config["model"].get("camera_translation_transform", "logd4"))
             init_kwargs = (
-                {"expected_camera_translation_transform": transform}
-                if transform != "logd4"
-                else {}
+                {"expected_camera_translation_transform": transform} if transform != "logd4" else {}
             )
             self._weights_id = load_initial_weights(
                 self.checkpoint_cfg["initialization"]["student"], self.lora, **init_kwargs
@@ -1022,9 +1020,9 @@ class H3TrainingRuntime:
         fraction = supervised / count if count else 0.0
         video, audio = video / count, audio / supervised if supervised else 0.0
         norm_mode = str(
-            getattr(self, "config", {}).get("train", {}).get(
-                "audio_loss_normalization", "supervised_mean"
-            )
+            getattr(self, "config", {})
+            .get("train", {})
+            .get("audio_loss_normalization", "supervised_mean")
         )
         effective_audio = (fraction * audio) if norm_mode == "sample_mean" else audio
         return {

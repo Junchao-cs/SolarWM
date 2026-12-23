@@ -1,4 +1,5 @@
 """Read-only short A/B and per-component throughput reports."""
+
 import argparse
 import json
 import statistics
@@ -14,24 +15,29 @@ def report(path, first):
     if not rows:
         raise ValueError("Not enough steady chunks")
     decode = data.get("video_ms", [0] * len(data["rows"]))[first:]
-    metrics = dict(zip(data["columns"], (statistics.mean(v) for v in zip(*rows)), strict=True))
+    metrics = dict(
+        zip(data["columns"], (statistics.mean(v) for v in zip(*rows, strict=False)), strict=True)
+    )
     metrics["dit_fps"] = 17000 / metrics["wall_ms"]
     if "video_ms" in data:
         metrics.update(video_ms=statistics.mean(decode))
         if "serial_ms" in data:
-            metrics["supply_fps"] = 17000/statistics.mean(data["serial_ms"][first:])
+            metrics["supply_fps"] = 17000 / statistics.mean(data["serial_ms"][first:])
         else:
-            metrics["serial_estimate_fps"] = 17000/(metrics["wall_ms"] + statistics.mean(decode))
+            metrics["serial_estimate_fps"] = 17000 / (metrics["wall_ms"] + statistics.mean(decode))
     return data, metrics
 
 
 def compare(a, b):
-    if a.shape != b.shape or not all(torch.isfinite(t).all() for t in (a,b)):
+    if a.shape != b.shape or not all(torch.isfinite(t).all() for t in (a, b)):
         raise RuntimeError("Invalid comparison")
     x, y = a.double().flatten(), b.double().flatten()
-    return dict(max_abs=(x-y).abs().max().item(), rmse=(x-y).square().mean().sqrt().item(),
-                relative_l2=((x-y).norm()/x.norm()).item(),
-                cosine=torch.nn.functional.cosine_similarity(x,y,0).item())
+    return dict(
+        max_abs=(x - y).abs().max().item(),
+        rmse=(x - y).square().mean().sqrt().item(),
+        relative_l2=((x - y).norm() / x.norm()).item(),
+        cosine=torch.nn.functional.cosine_similarity(x, y, 0).item(),
+    )
 
 
 if __name__ == "__main__":

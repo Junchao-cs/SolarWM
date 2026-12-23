@@ -1,4 +1,5 @@
 """Full-resolution archival encoding, separate from CRF24 live preview."""
+
 import subprocess
 
 
@@ -10,11 +11,42 @@ class Archive:
             raise FileExistsError(output)
         self.log = output.with_suffix(".archive.log").open("xb")
         # Matches the former imageio quality=8 / libx264 / yuv420p archive.
-        self.process = subprocess.Popen([ffmpeg, "-hide_banner", "-loglevel", "error",
-            "-nostdin", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s:v", "1344x768",
-            "-r", "24", "-i", "pipe:0", "-an", "-c:v", "libx264", "-crf", "10", "-preset", "veryfast",
-            "-threads", "8", "-pix_fmt", "yuv420p", "-f", "mp4", str(self.part)],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.log)
+        self.process = subprocess.Popen(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s:v",
+                "1344x768",
+                "-r",
+                "24",
+                "-i",
+                "pipe:0",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "10",
+                "-preset",
+                "veryfast",
+                "-threads",
+                "8",
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "mp4",
+                str(self.part),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=self.log,
+        )
         self.closed = False
 
     def append(self, array):

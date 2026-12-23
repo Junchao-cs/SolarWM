@@ -1,16 +1,18 @@
 """Image/prompt storage and isolated, cancellable conditioning preparation."""
+
 import base64
+import contextlib
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import warnings
+from pathlib import Path
 
 from .configuration import file_sha256, load_scenes
 
@@ -38,9 +40,10 @@ def write_json(path, value):
 def store_upload(config, body):
     """Accept bytes, never browser-supplied server paths or remote URLs."""
     from PIL import Image, ImageOps
+
     prompt, encoded = body.get("prompt"), body.get("image")
     if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 4000:
-        raise ValueError("enter a prompt (1–4000 characters)")
+        raise ValueError("enter a prompt (1-4000 characters)")
     if not isinstance(encoded, str) or len(encoded) > (MAX_IMAGE_BYTES + 2) // 3 * 4:
         raise ValueError("image must be at most 8 MiB")
     try:
@@ -53,7 +56,10 @@ def store_upload(config, body):
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(data)) as source:
-                if source.format not in ("PNG", "JPEG", "WEBP") or getattr(source, "n_frames", 1) != 1:
+                if (
+                    source.format not in ("PNG", "JPEG", "WEBP")
+                    or getattr(source, "n_frames", 1) != 1
+                ):
                     raise ValueError("use a single PNG, JPEG or WebP image")
                 if source.width * source.height > 16_000_000:
                     raise ValueError("image must be at most 16 megapixels")
@@ -68,6 +74,7 @@ def store_upload(config, body):
     manifest = Path(config["scenes"])
     # Only CPU I/O under this lock; the encoder never holds it.
     import fcntl
+
     with manifest.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         scenes = load_scenes(manifest)
@@ -85,8 +92,9 @@ def store_upload(config, body):
                 file.write(image_bytes)
                 file.flush()
                 os.fsync(file.fileno())
-        row = dict(scene_id=identity, title="My scene " + identity[-6:],
-                   first=str(target), prompt=prompt)
+        row = dict(
+            scene_id=identity, title="My scene " + identity[-6:], first=str(target), prompt=prompt
+        )
         scenes[identity] = row
         write_json(manifest, list(scenes.values()))
         return row
@@ -94,6 +102,7 @@ def store_upload(config, body):
 
 def cache_identity(config, row):
     from ..backends.standard.configure import SOURCE as model_path
+
     base = Path(config["base"])
     # Invalidate when installed conditioning files change in place. This is a
     # local cache stamp, not an attestation of checkpoint payload identity.
@@ -104,9 +113,15 @@ def cache_identity(config, row):
                 stat = path.stat()
                 installed.append((str(path.relative_to(base)), stat.st_size, stat.st_mtime_ns))
     from . import prepare_scene
-    inputs = dict(image=file_sha256(row["first"]), prompt=row["prompt"].strip(),
-                  base=str(base), model=file_sha256(model_path), encoder=file_sha256(prepare_scene.__file__),
-                  installed=installed)
+
+    inputs = dict(
+        image=file_sha256(row["first"]),
+        prompt=row["prompt"].strip(),
+        base=str(base),
+        model=file_sha256(model_path),
+        encoder=file_sha256(prepare_scene.__file__),
+        installed=installed,
+    )
     key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     return Path(config["state_directory"]) / "scene-features" / key, inputs
 
@@ -121,11 +136,13 @@ def cached_scene(config, row):
         return None
     receipt = json.loads((directory / "encoding.json").read_text())
     result = json.loads((directory / "scene.json").read_text())
-    if (receipt.get("cache_inputs") != json.loads(json.dumps(inputs))
-            or result.get("path") != str(directory / "condition.safetensors")
-            or result.get("sha256") != receipt.get("condition_sha256")
-            or file_sha256(result["path"]) != result["sha256"]
-            or file_sha256(directory / "first.png") != receipt.get("first_sha256")):
+    if (
+        receipt.get("cache_inputs") != json.loads(json.dumps(inputs))
+        or result.get("path") != str(directory / "condition.safetensors")
+        or result.get("sha256") != receipt.get("condition_sha256")
+        or file_sha256(result["path"]) != result["sha256"]
+        or file_sha256(directory / "first.png") != receipt.get("first_sha256")
+    ):
         raise ValueError("incomplete or changed scene cache; inspect " + str(directory))
     return dict(result, scene_id=row["scene_id"], title=row.get("title", row["scene_id"]))
 
@@ -133,9 +150,11 @@ def cached_scene(config, row):
 def encode_cached(config, row, device="cuda:0"):
     """Called only in the short-lived encoder process (or optional prepare CLI)."""
     from .prepare_scene import encode_scene
+
     directory, inputs = cache_identity(config, row)
     directory.parent.mkdir(parents=True, exist_ok=True)
     import fcntl
+
     with (directory.parent / (directory.name + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         existing = cached_scene(config, row)
@@ -145,14 +164,18 @@ def encode_cached(config, row, device="cuda:0"):
         # staging files for diagnosis; a subsequent request uses a fresh job.
         job = Path(tempfile.mkdtemp(prefix=".encoding-", dir=directory.parent))
         staging = job / "result"
-        result = encode_scene(Path(config["base"]), row["first"], row["prompt"],
-                              row["scene_id"], staging, device)
+        result = encode_scene(
+            Path(config["base"]), row["first"], row["prompt"], row["scene_id"], staging, device
+        )
         if cache_identity(config, row) != (directory, inputs):
             raise ValueError("scene inputs changed during encoding")
         receipt = json.loads((staging / "encoding.json").read_text())
         receipt.update(cache_inputs=inputs, first_sha256=file_sha256(staging / "first.png"))
-        result.update(path=str(directory / "condition.safetensors"), first=str(directory / "first.png"),
-                      title=row.get("title", row["scene_id"]))
+        result.update(
+            path=str(directory / "condition.safetensors"),
+            first=str(directory / "first.png"),
+            title=row.get("title", row["scene_id"]),
+        )
         write_json(staging / "scene.json", result)
         write_json(staging / "encoding.json", receipt)
         staging.rename(directory)
@@ -183,16 +206,41 @@ def prepare_isolated(config, row, cancelled, progress):
     root.mkdir(parents=True, exist_ok=True)
     job = Path(tempfile.mkdtemp(prefix="request-", dir=root))
     write_json(job / "request.json", dict(config=config, scene=row))
-    env = {k: v for k, v in os.environ.items() if k not in {
-        "RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "GROUP_RANK", "ROLE_RANK",
-        "ROLE_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "TORCHELASTIC_RUN_ID",
-        "TORCHELASTIC_ERROR_FILE"}}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "RANK",
+            "LOCAL_RANK",
+            "WORLD_SIZE",
+            "LOCAL_WORLD_SIZE",
+            "GROUP_RANK",
+            "ROLE_RANK",
+            "ROLE_WORLD_SIZE",
+            "MASTER_ADDR",
+            "MASTER_PORT",
+            "TORCHELASTIC_RUN_ID",
+            "TORCHELASTIC_ERROR_FILE",
+        }
+    }
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["OMP_NUM_THREADS"] = "2"
     with (job / "encoder.log").open("wb") as log:
-        child = subprocess.Popen([sys.executable, "-B", "-m", f"{__package__}.prepare_scene",
-            "--job", str(job / "request.json")], env=env, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=True)
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                f"{__package__}.prepare_scene",
+                "--job",
+                str(job / "request.json"),
+            ],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
         started = time.monotonic()
         try:
             while child.poll() is None:
@@ -200,13 +248,11 @@ def prepare_isolated(config, row, cancelled, progress):
                     raise PreparationCancelled()
                 if time.monotonic() - started > 1800:
                     raise RuntimeError("scene encoding timed out; log: " + str(job / "encoder.log"))
-                time.sleep(.1)
+                time.sleep(0.1)
         finally:
             if child.poll() is None:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
                 try:
                     child.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -214,10 +260,15 @@ def prepare_isolated(config, row, cancelled, progress):
                     child.wait(timeout=5)
         if cancelled():
             raise PreparationCancelled()
-        result = json.loads((job / "result.json").read_text()) if (job / "result.json").is_file() else {}
+        result = (
+            json.loads((job / "result.json").read_text()) if (job / "result.json").is_file() else {}
+        )
         if child.returncode or result.get("error"):
-            raise RuntimeError(result.get("error", "encoder exited " + str(child.returncode))
-                               + "; log: " + str(job / "encoder.log"))
+            raise RuntimeError(
+                result.get("error", "encoder exited " + str(child.returncode))
+                + "; log: "
+                + str(job / "encoder.log")
+            )
     prepared = cached_scene(config, row)
     if prepared is None or result.get("scene") != prepared:
         raise RuntimeError("encoder did not publish a valid scene")

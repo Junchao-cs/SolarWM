@@ -81,7 +81,7 @@ See [Install](#install) for setup, [Data](#data) for datasets, and
 
 ## 📰 News
 
-- **December 22, 2026** · We release **SolarWM-Lite**, an upgrade that adds stereo audio to SolarWM. [Project](https://junchao-cs.github.io/SolarWM-Web/) · [Training](docs/solar_wm_audio/README.md#training-stages) · [Inference](docs/solar_wm_audio/inference.md) · [Weights](https://huggingface.co/junchaoh-cs/SolarWM-Lite-H3-33B) · [Event and Memory training code and data](docs/solar_wm_audio/README.md#event-and-memory-training)
+- **December 24, 2026** · We release **SolarWM-Lite** ([Project](https://junchao-cs.github.io/SolarWM-Web/) · [Training](docs/solar_wm_audio/README.md#training-stages) · [Inference](docs/solar_wm_audio/inference.md) · [Weights](https://huggingface.co/junchaoh-cs/SolarWM-Lite-H3-33B) · [Event and Memory training code and data](docs/solar_wm_audio/README.md#event-and-memory-training)), an upgrade that adds stereo audio to SolarWM.
 
 - **November 20, 2026:** We speed up **SolarWM-H3 training by 1.9–2.1×** across Stage0.5, Stage1, and Stage2 (1.85× / 2.12× / 1.88×) with matching training trajectories, thanks to [ResearchBoost-Agent](https://github.com/DAGroup-PKU/ResearchBoost-Agent).
 
@@ -137,8 +137,7 @@ solar --help
 Video clips and preencoded H3 latents for SolarWM-Lite.
 
 - **[Event Data](https://huggingface.co/datasets/junchaoh-cs/SolarWM-Lite-Data/tree/main/recipes-h3/solarwm-audio-event-v1)** — Timed annotations for controlling what happens in a scene and when.
-- **[Memory Data](https://huggingface.co/datasets/junchaoh-cs/SolarWM-Lite-Data/tree/main/recipes-h3/solarwm-audio-memory-v1)** — Earlier views of the same scene for training the model to preserve visual details when revisiting a location.
-
+- **[Memory Data](https://huggingface.co/datasets/junchaoh-cs/SolarWM-Lite-Data/tree/main/recipes-h3/solarwm-audio-memory-v1)** — Earlier views help preserve scene details on revisits.
 - **Download:** [ModelScope International](https://modelscope.ai/datasets/Junchao-cs/SolarWM-Lite-Data/files) · [ModelScope China](https://modelscope.cn/datasets/junchao2003/SolarWM-Lite-Data)
 - **Training recipes and split indexes:** [Hugging Face](https://huggingface.co/datasets/junchaoh-cs/SolarWM-Lite-Data)
 

@@ -1,8 +1,10 @@
 """Shared scene manifest validation and content identity; no model selection."""
+
 import hashlib
 import json
 import re
 from pathlib import Path
+
 
 def file_sha256(path):
     digest = hashlib.sha256()
@@ -21,7 +23,11 @@ def load_scenes(path):
     for row in rows:
         row = dict(row)
         identity = row.get("scene_id", row.get("id"))
-        if not isinstance(identity, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", identity) or identity in seen:
+        if (
+            not isinstance(identity, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", identity)
+            or identity in seen
+        ):
             raise ValueError("unique scene id required")
         seen.add(identity)
         row["scene_id"] = identity
@@ -34,8 +40,12 @@ def load_scenes(path):
             if row.get("sha256", digest) != digest:
                 raise ValueError("scene condition hash differs: " + identity)
             row["sha256"] = digest
-        elif (not isinstance(row.get("prompt"), str) or not row["prompt"].strip()
-              or not row.get("first") or not Path(row["first"]).is_file()):
+        elif (
+            not isinstance(row.get("prompt"), str)
+            or not row["prompt"].strip()
+            or not row.get("first")
+            or not Path(row["first"]).is_file()
+        ):
             raise ValueError("an image and nonempty prompt are required for " + identity)
         scenes[identity] = row
     if not scenes:

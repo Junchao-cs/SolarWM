@@ -1,5 +1,7 @@
 """Factor the conditioned SGF pass into session, chunk and solver-step work."""
+
 import torch
+
 from solar.backends.minimax_h3.model import MINIMAX_H3_MODALITY_NUM
 from solar.backends.minimax_h3.stage2_audio import H3JointSGFCore
 
@@ -16,8 +18,14 @@ from ..acceleration.graph.window import MemoryWindow
 
 class MemoryCore(LiteCore):
     def __init__(self, parent, args):
-        H3JointSGFCore.__init__(self, parent.model, None, parent.device, parent.train,
-                                camera_translation_transform=parent.camera_translation_transform)
+        H3JointSGFCore.__init__(
+            self,
+            parent.model,
+            None,
+            parent.device,
+            parent.train,
+            camera_translation_transform=parent.camera_translation_transform,
+        )
         self.parent = parent
         self.base = parent.model.get_base_model()
         if self.base.rope.rope_freq_dim != 16:
@@ -28,19 +36,33 @@ class MemoryCore(LiteCore):
             merged = 0
         else:
             from solar.backends.minimax_h3.lora import H3_LORA_SUFFIXES
+
             from ...standard.acceleration.compile.projections import Projections
+
             projections = Projections
-            merged = sum(type(b.get_submodule(path)) is torch.nn.Linear
-                         for b in self.base.transformer_blocks for path in H3_LORA_SUFFIXES)
+            merged = sum(
+                type(b.get_submodule(path)) is torch.nn.Linear
+                for b in self.base.transformer_blocks
+                for path in H3_LORA_SUFFIXES
+            )
             if merged != 300:
                 raise RuntimeError("Incomplete main block fusion")
-        self.stats = dict(merged=merged, live_memory_projections=300-merged, captures=0, hits=0, inductor_graphs=0,
-                          prefixes=0, denoise=0, refresh=0, bank_passes=0)
+        self.stats = dict(
+            merged=merged,
+            live_memory_projections=300 - merged,
+            captures=0,
+            hits=0,
+            inductor_graphs=0,
+            prefixes=0,
+            denoise=0,
+            refresh=0,
+            bank_passes=0,
+        )
         self.window = MemoryWindow(self.device)
         self.staging = self.window.staging
         self.tables = TimeTable(self.base)
         self.kernels = projections(not args.no_compile, self.stats)
-        # Two AV widths × denoise/refresh, two transition graphs and one
+        # Two AV widths x denoise/refresh, two transition graphs and one
         # full retrieval graph per prompt length. Keep an A→B→A pair hot.
         self.bank = MemoryGraphBank(not args.no_graph, self.stats, capacity=14)
         self.share_memory = True
@@ -75,9 +97,25 @@ class MemoryCore(LiteCore):
         x, ids, *rest = self.fill_inputs
 
         def forward(x, indices, mod, cos, sin, qm, km, om, visible, tape=None):
-            return blocks(self.base, self.kernels, self.window, total, n, refresh=False,
-                          staging=None, x=x, indices=indices, modulation=mod,
-                          cos=cos, sin=sin, qm=qm, km=km, om=om, visible=visible, tape=tape)
+            return blocks(
+                self.base,
+                self.kernels,
+                self.window,
+                total,
+                n,
+                refresh=False,
+                staging=None,
+                x=x,
+                indices=indices,
+                modulation=mod,
+                cos=cos,
+                sin=sin,
+                qm=qm,
+                km=km,
+                om=om,
+                visible=visible,
+                tape=tape,
+            )
 
         key = ("bank", n, total) if n == 5040 else None
         self.bank.call(key, forward, (x[:, local].contiguous(), ids[local], *rest))

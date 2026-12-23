@@ -171,9 +171,7 @@ def prope_matrices(
 
     target_dtype = viewmats.dtype if output_dtype is None else output_dtype
     compute_dtype = torch.float64 if viewmats.dtype == torch.float64 else torch.float32
-    views = apply_camera_translation_transform(
-        viewmats.to(compute_dtype), translation_transform
-    )
+    views = apply_camera_translation_transform(viewmats.to(compute_dtype), translation_transform)
     fixed = _fixed_focal_K(Ks.to(compute_dtype))
     projection = torch.einsum("...ij,...jk->...ik", _lift_K(fixed), views)
     query_matrix = projection.transpose(-1, -2).to(target_dtype)
