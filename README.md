@@ -13,7 +13,7 @@ See [Install](#install) for setup, [Data](#data) for datasets, and
 
 <p align="left">
   <strong>SolarWM-Lite</strong> &nbsp; <a href="https://junchao-cs.github.io/SolarWM-Web/"><img alt="SolarWM-Lite project page" src="https://img.shields.io/badge/-Project%20Page-0A66C2?logo=googlechrome&amp;logoColor=white&amp;labelColor=555"></a>
-  <img alt="SolarWM-Lite paper (coming soon)" src="https://img.shields.io/badge/Paper-coming%20soon-lightgrey">
+  <a href="https://arxiv.org/pdf/2612.39765"><img alt="SolarWM-Lite paper" src="https://img.shields.io/badge/-Paper-B31B1B?logo=arxiv&amp;logoColor=white&amp;labelColor=555"></a>
   <a href="https://modelscope.ai/datasets/Junchao-cs/SolarWM-Lite-Data/files"><img alt="SolarWM-Lite dataset files on ModelScope" src="https://img.shields.io/badge/-Dataset-624AFF?logo=modelscope&amp;logoColor=white&amp;labelColor=555"></a>
   <a href="https://huggingface.co/junchaoh-cs/SolarWM-Lite-H3-33B"><img alt="SolarWM-Lite model weights" src="https://img.shields.io/badge/%F0%9F%A4%97-Model%20Weights-yellow"></a>
   <a href="docs/solar_wm_audio/README.md"><img alt="SolarWM-Lite documentation" src="https://img.shields.io/badge/-Docs-526A78?logo=readthedocs&amp;logoColor=white"></a>
@@ -81,7 +81,7 @@ See [Install](#install) for setup, [Data](#data) for datasets, and
 
 ## 📰 News
 
-- **December 24, 2026** · We release **SolarWM-Lite** ([Project](https://junchao-cs.github.io/SolarWM-Web/) · [Training](docs/solar_wm_audio/README.md#training-stages) · [Inference](docs/solar_wm_audio/inference.md) · [Weights](https://huggingface.co/junchaoh-cs/SolarWM-Lite-H3-33B) · [Event and Memory training code and data](docs/solar_wm_audio/README.md#event-and-memory-training)), an upgrade that adds stereo audio to SolarWM.
+- **December 24, 2026** · We release **SolarWM-Lite** ([Project](https://junchao-cs.github.io/SolarWM-Web/) · [Paper](https://arxiv.org/pdf/2612.39765) · [Training](docs/solar_wm_audio/README.md#training-stages) · [Inference](docs/solar_wm_audio/inference.md) · [Weights](https://huggingface.co/junchaoh-cs/SolarWM-Lite-H3-33B) · [Event and Memory training code and data](docs/solar_wm_audio/README.md#event-and-memory-training)), an upgrade that adds stereo audio to SolarWM.
 
 - **November 20, 2026:** We speed up **SolarWM-H3 training by 1.9–2.1×** across Stage0.5, Stage1, and Stage2 (1.85× / 2.12× / 1.88×) with matching training trajectories, thanks to [ResearchBoost-Agent](https://github.com/DAGroup-PKU/ResearchBoost-Agent).
 
@@ -217,8 +217,23 @@ Solar code license.
 
 ## 📖 BibTeX
 
-If you use SolarWM, please cite the paper below. Citations for SolarRenderer
-and the technical blogs are available in the expandable sections.
+Please cite the paper for the version you use.
+
+**SolarWM-Lite**
+
+```bibtex
+@misc{huang2026solarwmliteinteractiveworldmodels,
+      title={SolarWM-Lite: Less Is More for Interactive World Models},
+      author={Junchao Huang and Shengju Qian and Zixin Zhang and Zhuoran Zhao and Guian Fang and Dongyue Lu and Xinye Li and Yue Su and Xianghao Kong and Yihua Du and Zhuotao Tian and Xinting Hu and Shaoshuai Shi and Xin WANG and Li Jiang},
+      year={2026},
+      eprint={2612.39765},
+      archivePrefix={arXiv},
+      primaryClass={cs.CV},
+      url={https://arxiv.org/abs/2612.39765},
+}
+```
+
+**SolarWM 1.0**
 
 ```bibtex
 @misc{huang2026solarwmopendatascalable,
