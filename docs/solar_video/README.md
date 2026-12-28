@@ -1,7 +1,7 @@
 # solar_video training
 
 Train a MiniMax-H3 LoRA on variable-length video and stereo audio without camera
-inputs. The [seven recipes](../../configs/solar_video_audio/) use preencoded
+inputs. The [seven MiniMax-H3 recipes](../../configs/solar_video_audio/minimax_h3/) use preencoded
 WebDataset samples. They share the Solar CLI, run manifests and output layout.
 The backend accepts training runs only.
 
@@ -13,13 +13,13 @@ classifier-free guidance (CFG). SP is the number of sequence-parallel ranks per 
 
 | Stage | Method | Guidance | SP |
 | --- | --- | --- | --- |
-| 0.5 | [Bidirectional flow matching](../../configs/solar_video_audio/stage0p5-varlen-cfg-audio-lora384-sp2.yaml) | Frozen CFG adapter | 2 |
-| 0.5 | [Bidirectional flow matching](../../configs/solar_video_audio/stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml) | Inverse CFG | 2 |
-| 1 | [Diffusion forcing](../../configs/solar_video_audio/stage1-varlen-df-cfg-audio-lora384-sp2.yaml) | Frozen CFG adapter | 2 |
-| 1 | [Diffusion forcing](../../configs/solar_video_audio/stage1-varlen-df-inversecfg-audio-lora384-sp2.yaml) | Inverse CFG | 2 |
-| 1 | [Single-chunk teacher forcing](../../configs/solar_video_audio/stage1-varlen-sctf-inversecfg-audio-lora384-sp1.yaml) | Inverse CFG | 1 |
-| 1 | [Parallel teacher forcing](../../configs/solar_video_audio/stage1-varlen-ptf-inversecfg-audio-lora384-sp4.yaml) | Inverse CFG | 4 |
-| 1.5 | [Resampling forcing with diffusion forcing](../../configs/solar_video_audio/stage1p5-varlen-rf-df-inversecfg-audio-lora384-sp2.yaml) | Inverse CFG | 2 |
+| 0.5 | [Bidirectional flow matching](../../configs/solar_video_audio/minimax_h3/stage0p5-varlen-cfg-audio-lora384-sp2.yaml) | Frozen CFG adapter | 2 |
+| 0.5 | [Bidirectional flow matching](../../configs/solar_video_audio/minimax_h3/stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml) | Inverse CFG | 2 |
+| 1 | [Diffusion forcing](../../configs/solar_video_audio/minimax_h3/stage1-varlen-df-cfg-audio-lora384-sp2.yaml) | Frozen CFG adapter | 2 |
+| 1 | [Diffusion forcing](../../configs/solar_video_audio/minimax_h3/stage1-varlen-df-inversecfg-audio-lora384-sp2.yaml) | Inverse CFG | 2 |
+| 1 | [Single-chunk teacher forcing](../../configs/solar_video_audio/minimax_h3/stage1-varlen-sctf-inversecfg-audio-lora384-sp1.yaml) | Inverse CFG | 1 |
+| 1 | [Parallel teacher forcing](../../configs/solar_video_audio/minimax_h3/stage1-varlen-ptf-inversecfg-audio-lora384-sp4.yaml) | Inverse CFG | 4 |
+| 1.5 | [Resampling forcing with diffusion forcing](../../configs/solar_video_audio/minimax_h3/stage1p5-varlen-rf-df-inversecfg-audio-lora384-sp2.yaml) | Inverse CFG | 2 |
 
 ## Install and check the configuration
 
@@ -30,7 +30,7 @@ supports configuration and index inspection on CPU.
 
 ```bash
 python -m pip install -e '.[solar_video]'
-recipe=configs/solar_video_audio/stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml
+recipe=configs/solar_video_audio/minimax_h3/stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml
 python -m solar config resolve --config "$recipe"
 ```
 

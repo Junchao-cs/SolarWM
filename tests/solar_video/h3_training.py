@@ -17,9 +17,8 @@ from peft.tuners.lora.layer import Linear
 from safetensors.torch import save_file
 
 from solar.cli import main
+from tests.solar_video.recipes import H3_RECIPES
 from tests.solar_video.test_stage0p5_variable_length_packing import _create_varlen_dataset
-
-RECIPES = Path(__file__).resolve().parents[2] / "configs" / "solar_video_audio"
 
 
 def test_train_packed_h3_through_three_stages(tmp_path: Path) -> None:
@@ -45,7 +44,7 @@ def test_train_packed_h3_through_three_stages(tmp_path: Path) -> None:
         str(data / "empty-prompt.safetensors"),
     )
     for stage in ("stage0p5", "stage1", "stage1p5"):
-        (recipe,) = RECIPES.glob(f"{stage}-varlen-*inversecfg*sp2.yaml")
+        (recipe,) = H3_RECIPES.glob(f"{stage}-varlen-*inversecfg*sp2.yaml")
         cfg = yaml.safe_load(recipe.read_text())
         cfg["model"].update(
             checkpoint_path=str(tmp_path / "backbone"),

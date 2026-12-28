@@ -51,9 +51,7 @@ from solar.backends.solar_video.modeling.geometry import (
 )
 from solar.config import load_config
 from solar.errors import ConfigurationError
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-EXAMPLES_DIR = REPO_ROOT / "configs" / "solar_video_audio"
+from tests.solar_video.recipes import H3_RECIPES
 
 
 def _make_stub_sample(
@@ -447,7 +445,7 @@ def test_stream_defaults_and_validator_contracts_for_packing_cache_and_speedup(
         "stage1p5-varlen-rf-df-inversecfg-audio-lora384-sp2.yaml": 50176,
     }
     for fname, budget in expected_budgets.items():
-        cfg = load_config(EXAMPLES_DIR / fname).values
+        cfg = load_config(H3_RECIPES / fname).values
         assert cfg["train"]["speedup"] is True
         contract = validate_config(cfg)
         assert contract.sequence_packing is not None
@@ -460,7 +458,7 @@ def test_stream_defaults_and_validator_contracts_for_packing_cache_and_speedup(
     # 2) Verify omitted packing & transport fields resolve to the new high-fill / large-cache
     # defaults, and test full train.speedup mapping validation + invalid rejection:
     base_cfg = yaml.safe_load(
-        (EXAMPLES_DIR / "stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml").read_text(
+        (H3_RECIPES / "stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml").read_text(
             encoding="utf-8"
         )
     )

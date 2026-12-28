@@ -33,6 +33,7 @@ from solar.backends.solar_video.modeling.geometry import (
     latent_frames_to_pixel_frames,
 )
 from solar.errors import ConfigurationError
+from tests.solar_video.recipes import H3_RECIPES
 
 
 def _make_synthetic_sample(
@@ -612,14 +613,10 @@ def test_config_validator_accepts_shard_window_and_rejects_invalid_shuffle_mode(
 ) -> None:
     import yaml
 
-    repo_root = Path(__file__).resolve().parents[2]
     cfg = yaml.safe_load(
-        (
-            repo_root
-            / "configs"
-            / "solar_video_audio"
-            / "stage1-varlen-df-inversecfg-audio-lora384-sp2.yaml"
-        ).read_text(encoding="utf-8")
+        (H3_RECIPES / "stage1-varlen-df-inversecfg-audio-lora384-sp2.yaml").read_text(
+            encoding="utf-8"
+        )
     )
     cfg["data"]["shuffle_mode"] = "shard_window"
     cfg["data"]["active_shard_window"] = 64

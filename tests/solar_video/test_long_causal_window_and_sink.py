@@ -37,9 +37,7 @@ from solar.backends.solar_video.modeling.lora import inject_lora
 from solar.backends.solar_video.modeling.transformer import build_synthetic_minimax_h3_model
 from solar.backends.solar_video.training import Stage1Core
 from solar.errors import ConfigurationError, DataContractError
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-EXAMPLES_DIR = REPO_ROOT / "configs" / "solar_video_audio"
+from tests.solar_video.recipes import H3_RECIPES
 
 
 def _make_fp32_causal_model() -> tuple[Any, Any]:
@@ -91,7 +89,7 @@ def test_canonical_varlen_causal_configs_and_validator_bounds() -> None:
         "stage1-varlen-df-inversecfg-audio-lora384-sp2.yaml",
         "stage1p5-varlen-rf-df-inversecfg-audio-lora384-sp2.yaml",
     ):
-        cfg = yaml.safe_load((EXAMPLES_DIR / fname).read_text(encoding="utf-8"))
+        cfg = yaml.safe_load((H3_RECIPES / fname).read_text(encoding="utf-8"))
         contract = validate_config(cfg)
         assert cfg["model"]["causal_training_history"] == "full"
         assert cfg["model"]["rollout_max_prior_clean_chunks"] == 5
@@ -100,7 +98,7 @@ def test_canonical_varlen_causal_configs_and_validator_bounds() -> None:
         assert contract.sequence_packing.oversize_policy == "crop_chunks"
 
     bad_sink = yaml.safe_load(
-        (EXAMPLES_DIR / "stage1-varlen-df-inversecfg-audio-lora384-sp2.yaml").read_text(
+        (H3_RECIPES / "stage1-varlen-df-inversecfg-audio-lora384-sp2.yaml").read_text(
             encoding="utf-8"
         )
     )
@@ -109,7 +107,7 @@ def test_canonical_varlen_causal_configs_and_validator_bounds() -> None:
         validate_config(bad_sink)
 
     bad_hist = yaml.safe_load(
-        (EXAMPLES_DIR / "stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml").read_text(
+        (H3_RECIPES / "stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml").read_text(
             encoding="utf-8"
         )
     )

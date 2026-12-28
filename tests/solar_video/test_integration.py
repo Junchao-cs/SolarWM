@@ -14,15 +14,19 @@ from solar.backends import load_backend
 from solar.cli import main
 from solar.config import load_config
 from solar.errors import ConfigurationError
+from tests.solar_video.recipes import H3_RECIPES, VIDEO_CONFIGS
 
-RECIPES = Path(__file__).resolve().parents[2] / "configs" / "solar_video_audio"
-FIRST = RECIPES / "stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml"
+FIRST = H3_RECIPES / "stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml"
 
 
-def test_training_recipes() -> None:
+def test_video_recipes_are_grouped_by_backbone() -> None:
+    assert not list(VIDEO_CONFIGS.glob("*.yaml"))
+
+
+def test_minimax_h3_training_recipes() -> None:
     backend = load_backend("solar_video")
     actual = set()
-    paths = sorted(RECIPES.rglob("*.yaml"))
+    paths = sorted(H3_RECIPES.glob("*.yaml"))
     assert len(paths) == 7
     for path in paths:
         config = load_config(path).values
@@ -67,7 +71,7 @@ assert main(["data", "inspect-video", sys.argv[1], "--max-tokens-per-rank", "501
 assert "torch" not in sys.modules
 """
     subprocess.run(
-        [sys.executable, "-c", code, str(index), *map(str, RECIPES.glob("*.yaml"))],
+        [sys.executable, "-c", code, str(index), *map(str, VIDEO_CONFIGS.rglob("*.yaml"))],
         stdout=subprocess.DEVNULL,
         check=True,
     )

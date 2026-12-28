@@ -41,9 +41,7 @@ from solar.backends.solar_video.modeling.transformer import build_synthetic_mini
 from solar.backends.solar_video.training import Stage0p5Core, supervised_mean_scale
 from solar.backends.solar_video.training.checkpoint import resume_full_checkpoint, save_checkpoint
 from solar.errors import ConfigurationError, DataContractError
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-EXAMPLES_DIR = REPO_ROOT / "configs" / "solar_video_audio"
+from tests.solar_video.recipes import H3_RECIPES
 
 
 def _free_port() -> int:
@@ -156,7 +154,7 @@ def test_dual_conditioning_sample_switching_and_token_accounting() -> None:
 
 def test_deterministic_blake2s_t2va_prob_and_validator_contracts(tmp_path: Path) -> None:
     cfg = yaml.safe_load(
-        (EXAMPLES_DIR / "stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml").read_text(
+        (H3_RECIPES / "stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml").read_text(
             encoding="utf-8"
         )
     )
@@ -169,7 +167,7 @@ def test_deterministic_blake2s_t2va_prob_and_validator_contracts(tmp_path: Path)
         validate_config(missing_uc)
 
     bad_stage = yaml.safe_load(
-        (EXAMPLES_DIR / "stage1-varlen-df-inversecfg-audio-lora384-sp2.yaml").read_text(
+        (H3_RECIPES / "stage1-varlen-df-inversecfg-audio-lora384-sp2.yaml").read_text(
             encoding="utf-8"
         )
     )

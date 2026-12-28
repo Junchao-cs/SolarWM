@@ -35,7 +35,7 @@ jobs:
 
           configs = sorted(Path("configs/solar_wm").rglob("*.yaml"))
           assert configs
-          video_configs = sorted(Path("configs/solar_video_audio").glob("*.yaml"))
+          video_configs = sorted(Path("configs/solar_video_audio").rglob("*.yaml"))
           assert video_configs
           for config in configs + video_configs:
               subprocess.run(
@@ -143,7 +143,7 @@ jobs:
               "configs/solar_wm/wan22_ti2v_5b/train_stage0p5_fm_81f.yaml",
           }
           required_sdist.update(
-              path.as_posix() for path in Path("configs/solar_video_audio").glob("*.yaml")
+              path.as_posix() for path in Path("configs/solar_video_audio").rglob("*.yaml")
           )
           required_sdist.update(realtime_files)
           required_sdist.update(source_modules)
