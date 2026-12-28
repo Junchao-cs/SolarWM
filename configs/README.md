@@ -1,7 +1,8 @@
 # Configurations
 
-| Directory | Task | Inference guide |
+| Directory | Task | Guide |
 | --- | --- | --- |
+| [`solar_video_audio/`](solar_video_audio/) | Train on variable-length video and stereo audio without camera inputs. | [solar_video training](../docs/solar_video/README.md) |
 | [`solar_renderer/`](solar_renderer/) | Render a scene from a structure video and a prompt. | [SolarRenderer](../docs/solar_renderer/inference.md) |
 | [`solar_wm/`](solar_wm/) | Generate camera-controlled video without audio. | [SolarWM](../docs/solar_wm/quickstart.md#5-run-stage2-inference) |
 | [`solar_wm_audio/`](solar_wm_audio/) | Generate camera-controlled video with stereo audio. | [SolarWM-Lite](../docs/solar_wm_audio/inference.md) |

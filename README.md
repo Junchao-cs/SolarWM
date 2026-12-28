@@ -117,6 +117,7 @@ Each guide specifies the required Python, PyTorch, and CUDA versions.
 | Use case | Installation guide |
 | --- | --- |
 | SolarWM-Lite (MiniMax-H3) and SolarWM (Wan2.2, LTX-2.5, MiniMax-H3) | [Runtime environments](docs/solar_wm/environments.md) |
+| solar_video · variable-length video and audio training | [Setup and recipes](docs/solar_video/README.md) |
 | SolarRenderer · training and inference | [SolarRenderer setup](docs/solar_renderer/README.md#install) |
 | SolarWM-Lite H3 · realtime interaction | [Realtime deployment](deploy/solar_wm_audio/README.md) |
 | SolarWM-H3 · realtime interaction | [Realtime deployment](deploy/solar_wm/README.md) |

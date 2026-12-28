@@ -1,0 +1,159 @@
+action: train
+checkpoint:
+  ema:
+    decay: 0.995
+    dtype: float32
+    enabled: true
+    sharded: true
+    start_step: 0
+    update_every_steps: 1
+  initialization:
+    student:
+      path: checkpoints/stage0p5-inversecfg
+      stage: stage0p5
+      weight_source: ema
+  save_every_steps: 500
+  save_optimizer: true
+  save_steps: []
+data:
+  active_shard_window: 32
+  av:
+    enabled: true
+    profile: native24_158f_v1
+  dataset_name: solar_video_preencoded_wds
+  encoded_latents: 47
+  encoder_contract_path: data/solar_video/encoder-contract.json
+  format: webdataset
+  height: 768
+  index_root: data/solar_video
+  input_mode: preencoded
+  latent_channels: 24
+  latent_height: 48
+  latent_width: 84
+  max_encoded_latents: null
+  min_encoded_latents: 7
+  num_workers: 8
+  pixel_frames: 158
+  preencode_version: solar_video.varlen.audio.v1
+  prefetch_factor: 2
+  seed: 42
+  shuffle_buffer: 65536
+  shuffle_mode: shard_window
+  silence_latents_path: data/solar_video/silence.safetensors
+  test_index: index.test.jsonl.gz
+  train_index: index.train.jsonl.gz
+  train_target_latents: 45
+  transport:
+    kind: local
+    max_cached_shards: 64
+    root: data/solar_video
+  variable_length: true
+  width: 1344
+distributed:
+  context_parallel_size: 1
+  sequence_parallel_size: 4
+  sp_peers_share_rng: true
+  sp_peers_share_sample: true
+  world_size: 256
+model:
+  adapter:
+    alpha: 384
+    bias: none
+    dropout: 0.0
+    dtype: bfloat16
+    expected_target_linear_modules: 312
+    expected_trainable_parameters: 2075394048
+    rank: 384
+    target: block_qkvo_ffn
+    type: lora
+  architecture: minimax-h3-33b
+  attention_backend: cudnn
+  attention_head_dim: 128
+  checkpoint_path: models/backbone
+  family: solar_video
+  latent_channels: 24
+  latent_height: 48
+  latent_width: 84
+  load_conditioners: false
+  max_prior_clean_chunks: 8
+  num_frames_per_block: 5
+  rows_per_latent: 1008
+  torch_dtype: bfloat16
+  training_assistant: null
+  training_mode: lora
+  transformer_device_map: null
+  transformer_subfolder: transformer
+name: solar_video-stage1-varlen-ptf-inversecfg-audio-lora384-sp4
+runtime:
+  output_dir: outputs/solar_video-stage1-varlen-ptf-inversecfg-audio-lora384-sp4
+schema: solarwm.run.v1
+train:
+  audio_loss_normalization: sample_mean
+  audio_loss_weight: 1.0
+  audio_timestep_shift: 3.0
+  causal_mode: teacher_forcing
+  coupled_av_timesteps: true
+  forcing_mode: parallel_tf
+  fsdp:
+    activation_checkpointing: true
+    buffer_dtype: null
+    frozen_base_shard_size: 8
+    param_dtype: null
+    preserve_checkpoint_dtype: true
+    reduce_dtype: float32
+    sharding_strategy: HYBRID_SHARD
+  global_batch_size: 64
+  gradient_accumulation_steps: 1
+  inverse_cfg:
+    audio_scale: 3.5
+    drop_text_prob: 0.0
+    enabled: true
+    scale: 3.5
+    sigma_min: 0.15
+    uncond_mode: image_only
+  keyframe_noise_augmentation: 0.999
+  max_steps: 10000
+  micro_batch_size: 1
+  objective: flow_matching
+  optimizer:
+    betas:
+    - 0.9
+    - 0.99
+    epsilon: 1.0e-08
+    gradient_clip: 1.0
+    learning_rate: 5.0e-05
+    min_lr_ratio: 0.1
+    name: fp32_master_adamw
+    warmup_steps: 300
+    weight_decay: 0.01
+  precision: bfloat16
+  sequence_packing:
+    enabled: true
+    loss_reduction: sample_mean
+    max_samples_per_pack: 32
+    max_tokens_per_rank: 50176
+    oversize_policy: error
+    packing_buffer_size: 128
+    pad_to_max_tokens: false
+    strategy: best_fit
+  speedup: true
+  stage: stage1
+  timestep_max_sigma: 1.0
+  timestep_min_sigma: 0.0
+  video_timestep_shift: 12.0
+validation:
+  decode_latents: 47
+  fps: 24
+  latent_frames: 47
+  match_sample_latents: true
+  noise_seed: 42
+  num_inference_steps: 30
+  passes:
+  - live
+  - ema
+  pixel_frames: 158
+  rollout_latents: 50
+  sample_count: 128
+  selection_seed: 42
+  smoke_step: 20
+  validate_every_steps: 500

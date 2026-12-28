@@ -38,6 +38,14 @@ h3 = [
   "imageio==2.37.4",
   "imageio-ffmpeg==0.6.0",
 ]
+solar_video = [
+  "torch>=2.5",
+  "diffusers==0.40.0",
+  "transformers>=4.46.2",
+  "peft==0.20.0",
+  "safetensors>=0.4",
+  "einops>=0.8",
+]
 renderer = [
   "torch>=2.8,<2.9",
   "torchvision>=0.23,<0.24",
@@ -61,6 +69,7 @@ ltx = [
   "av",
 ]
 dev = [
+  "peft==0.20.0",
   "build>=1.2",
   "decord>=0.6",
   "diffusers==0.38.0",

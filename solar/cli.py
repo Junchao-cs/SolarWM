@@ -100,6 +100,20 @@ def build_parser() -> argparse.ArgumentParser:
     data_commands = data.add_subparsers(dest="data_command", required=True)
     inspect = data_commands.add_parser("inspect")
     inspect.add_argument("index", type=Path)
+    video = data_commands.add_parser(
+        "inspect-video", help="inspect a solar_video index and simulate sequence packing"
+    )
+    video.add_argument("index", type=Path)
+    video.add_argument("--max-tokens-per-rank", type=int)
+    video.add_argument("--sp-size", type=int, default=1)
+    video.add_argument("--stage", choices=("stage0p5", "stage1", "stage1p5"), default="stage0p5")
+    video.add_argument(
+        "--forcing-mode",
+        choices=("upgraded_df", "single_chunk_tf", "parallel_tf"),
+        default="upgraded_df",
+    )
+    video.add_argument("--latent-height", type=int, default=48)
+    video.add_argument("--latent-width", type=int, default=84)
     warm = data_commands.add_parser(
         "warm-cache", help="optionally prepare an explicit shard working set before training"
     )
@@ -325,6 +339,26 @@ def _config_command(args: argparse.Namespace) -> int:
 
 
 def _data_command(args: argparse.Namespace) -> int:
+    if args.data_command == "inspect-video":
+        from solar.backends.solar_video import data as video
+
+        video_rows = video.read_index(args.index)
+        summary = video.inventory(video_rows)
+        summary["shard_source_diversity"] = video.audit_shard_source_diversity(
+            [(r.shard, video.infer_source_group(r.sample_id)) for r in video_rows]
+        )
+        if args.max_tokens_per_rank is not None:
+            summary["sequence_packing_simulation"] = video.simulate_index_packing(
+                video_rows,
+                max_tokens_per_rank=args.max_tokens_per_rank,
+                sp_size=args.sp_size,
+                stage=args.stage,
+                forcing_mode=args.forcing_mode,
+                latent_height=args.latent_height,
+                latent_width=args.latent_width,
+            )
+        _write_json(summary)
+        return 0
     if args.data_command == "warm-cache":
         from dataclasses import asdict
 

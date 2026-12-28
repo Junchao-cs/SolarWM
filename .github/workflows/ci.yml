@@ -35,13 +35,15 @@ jobs:
 
           configs = sorted(Path("configs/solar_wm").rglob("*.yaml"))
           assert configs
-          for config in configs:
+          video_configs = sorted(Path("configs/solar_video_audio").glob("*.yaml"))
+          assert video_configs
+          for config in configs + video_configs:
               subprocess.run(
                   [sys.executable, "-m", "solar", "config", "resolve", "--config", str(config)],
                   check=True,
                   stdout=subprocess.DEVNULL,
               )
-          print(f"validated {len(configs)} example configs")
+          print(f"validated {len(configs) + len(video_configs)} example configs")
           PY
       - run: python -m build
       - name: Verify package artifacts
@@ -114,6 +116,8 @@ jobs:
               "skills/solarrenderer-caption/scripts/conditions.py",
               "skills/solarrenderer-caption/scripts/check.py",
               "skills/solarrenderer-caption/scripts/first_frame.py",
+              "configs/README.md",
+              "docs/solar_video/README.md",
               "docs/solar_wm/environments.md",
               "docs/solar_renderer/README.md",
               "docs/solar_renderer/inference.md",
@@ -138,6 +142,9 @@ jobs:
               "SECURITY.md",
               "configs/solar_wm/wan22_ti2v_5b/train_stage0p5_fm_81f.yaml",
           }
+          required_sdist.update(
+              path.as_posix() for path in Path("configs/solar_video_audio").glob("*.yaml")
+          )
           required_sdist.update(realtime_files)
           required_sdist.update(source_modules)
           required_sdist.update(path.as_posix() for path in example_files)
@@ -149,7 +156,7 @@ jobs:
           assert not any("/node_modules/" in name or "/.solarwm-source/" in name for name in names)
           PY
           python -m pip install --force-reinstall --no-deps dist/*.whl
-          pushd /tmp
+          pushd "$RUNNER_TEMP"
           python -m solar --version
           solar --version
           solarwm --version
@@ -187,7 +194,7 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install -e '.[renderer]' pytest
-      - run: pytest -q tests/renderer
+      - run: pytest -q tests/renderer tests/solar_video/h3_training.py
 
   renderer-demo:
     runs-on: ubuntu-latest
@@ -214,5 +221,5 @@ jobs:
       - run: python -m pip install 'reactor-runtime==3.8.3' 'numpy>=2.1' PyYAML Pillow 'av>=18' pytest
       - run: PYTHONPATH=. python -m pytest tests/ -q
         working-directory: deploy/solar_renderer/reactor
-      - run: python -m reactor_runtime.schema --path . --out /tmp/solar-renderer-schema.json
+      - run: python -m reactor_runtime.schema --path . --out "$RUNNER_TEMP/solar-renderer-schema.json"
         working-directory: deploy/solar_renderer/reactor

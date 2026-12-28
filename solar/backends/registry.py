@@ -32,6 +32,9 @@ class Backend(Protocol):
 
 
 _BUILTINS = {
+    "solar_video": BackendSpec(
+        "solar_video", "Video and audio generation", "solar.backends.solar_video"
+    ),
     "wan22_ti2v_5b": BackendSpec("wan22_ti2v_5b", "Wan2.2 TI2V-5B", "solar.backends.wan22"),
     "wan22_i2v_a14b": BackendSpec("wan22_i2v_a14b", "Wan2.2 I2V-A14B", "solar.backends.wan22"),
     "ltx25_video": BackendSpec("ltx25_video", "LTX-2.5 video-only", "solar.backends.ltx25"),

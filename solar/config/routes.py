@@ -9,6 +9,7 @@ from typing import Any
 from solar.errors import ConfigurationError
 
 _ALIASES = {
+    "solar_video": "solar_video",
     "wan22_ti2v_5b": "wan22_ti2v_5b",
     "wan2.2-ti2v-5b": "wan22_ti2v_5b",
     "wan22_i2v_a14b": "wan22_i2v_a14b",
@@ -36,6 +37,10 @@ class Route:
 
 _SUPPORTED = frozenset(
     {
+        Route("solar_video", "stage0p5", "bidirectional", "flow_matching"),
+        Route("solar_video", "stage1", "teacher_forcing", "flow_matching"),
+        Route("solar_video", "stage1", "teacher_forcing", "anyflow_forward_map", "v1_5"),
+        Route("solar_video", "stage1p5", "resampling_forcing", "flow_matching"),
         # Wan2.2 TI2V-5B routes.
         Route("wan22_ti2v_5b", "stage0p5", "bidirectional", "flow_matching"),
         Route("wan22_ti2v_5b", "stage1", "teacher_forcing", "flow_matching"),
@@ -87,6 +92,12 @@ def resolve_route(config: Mapping[str, Any]) -> Route:
 
 def validate_route(config: Mapping[str, Any]) -> Route:
     action = str(config.get("action", "")).lower()
+    family = str(_mapping(config, "model").get("family", "")).strip().lower()
+    if family == "solar_video":
+        if action != "train":
+            raise ConfigurationError("solar_video supports training only")
+        if _mapping(config, "data").get("variable_length") is not True:
+            raise ConfigurationError("solar_video requires data.variable_length=true")
     if action == "preencode":
         model = _mapping(config, "model")
         family_raw = str(model.get("family", "")).strip().lower()
