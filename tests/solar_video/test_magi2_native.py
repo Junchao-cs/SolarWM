@@ -120,3 +120,38 @@ def test_routing_and_uneven_shards():
     for rows in (2, 16, 64, 512, 4096):
         spans = [shard_span(rows, 19, i) for i in range(19)]
         assert [j for a, b in spans for j in range(a, b)] == list(range(rows))
+
+
+def test_tiled_expert_output_and_all_gradients(monkeypatch):
+    from solar.backends.solar_video.magi2_ar.parallel import expert_forward, expert_tiles
+
+    assert expert_tiles([8, 16, 48, 56, 64], 16) == [2, 1, 2]
+
+    def grouped(x, weight, *, offs):
+        ends = offs.tolist()
+        return torch.cat(
+            [x[a:b] @ w for a, b, w in zip([0, *ends[:-1]], ends, weight, strict=True)]
+        )
+
+    monkeypatch.setattr(torch, "_grouped_mm", grouped, raising=False)
+    x = torch.randn(9, 4, requires_grad=True)
+    probs = torch.randn(9, 2, requires_grad=True)
+    ids = torch.tensor([[0, 3]] * 8 + [[1, 3]])
+    up = torch.randn(4, 16, 4, requires_grad=True)
+    down = torch.randn(4, 4, 8, requires_grad=True)
+
+    def activation(x):
+        a, b = x.chunk(2, -1)
+        return a.sigmoid() * b
+
+    actual = expert_forward(x, probs, ids, up, down, activation, tile_rows=8)
+    hidden = activation(torch.einsum("si,skhi->skh", x, up[ids]))
+    ref = torch.einsum("sk,skh,skih->si", probs, hidden, down[ids])
+    torch.testing.assert_close(actual, ref)
+    params = (x, probs, up, down)
+    for a, b in zip(
+        torch.autograd.grad(actual.sum(), params),
+        torch.autograd.grad(ref.sum(), params),
+        strict=True,
+    ):
+        torch.testing.assert_close(a, b, atol=2e-5, rtol=1e-5)

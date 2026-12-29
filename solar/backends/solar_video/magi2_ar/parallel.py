@@ -8,6 +8,7 @@ from types import MethodType
 import torch
 import torch.distributed as dist
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 class _Exchange(torch.autograd.Function):
@@ -98,7 +99,7 @@ def expert_layout(ids, experts, alignment=8):
     """Map real routes to aligned grouped GEMM rows, leaving holes for padding."""
     flat = ids.flatten()
     counts = torch.bincount(flat, minlength=experts)
-    sizes = (counts + alignment - 1) // alignment * alignment
+    sizes = (counts.clamp_min(1) + alignment - 1) // alignment * alignment
     before = (sizes - counts).cumsum(0) - (sizes - counts)
     order = flat.argsort(stable=True)
     slots = torch.arange(len(flat), device=ids.device) + before[flat[order]]
@@ -106,20 +107,53 @@ def expert_layout(ids, experts, alignment=8):
     return order, slots, inverse, sizes.cumsum(0, dtype=torch.int32)
 
 
-def expert_forward(x, probs, ids, up, down, activation):
-    order, slots, inverse, ends = expert_layout(ids, len(up))
-    padded = x.new_zeros((int(ends[-1]), x.size(-1)))
-    padded = padded.index_copy_(0, slots, x.index_select(0, order // ids.size(-1)))
-    hidden = torch._grouped_mm(padded, up.transpose(1, 2), offs=ends)
+def expert_tiles(ends, limit=65536):
+    """Group adjacent whole experts, bounding the fp32 activation workspace.
+
+    A single busy expert may exceed the limit, but can have at most one
+    route per input token. Never split an expert gradient across tiles.
+    """
+    groups = []
+    start = base = 0
+    for i, end in enumerate(ends):
+        if i > start and end - base > limit:
+            groups.append(i - start)
+            start, base = i, ends[i - 1]
+    groups.append(len(ends) - start)
+    return groups
+
+
+def _tile(x, up, down, offsets, activation):
+    hidden = torch._grouped_mm(x, up.transpose(1, 2), offs=offsets)
     hidden = activation(hidden).to(x.dtype)
-    rows = torch._grouped_mm(hidden, down.transpose(1, 2), offs=ends)
+    return torch._grouped_mm(hidden, down.transpose(1, 2), offs=offsets)
+
+
+def expert_forward(x, probs, ids, up, down, activation, tile_rows=65536):
+    order, slots, inverse, ends = expert_layout(ids, len(up))
+    boundaries = ends.tolist()
+    padded = x.new_zeros((boundaries[-1], x.size(-1)))
+    padded.index_copy_(0, slots, x.index_select(0, order // ids.size(-1)))
+    sizes = expert_tiles(boundaries, tile_rows)
+    pieces = []
+    start = first = 0
+    for w1, w2 in zip(up.split(sizes), down.split(sizes), strict=True):
+        last = first + len(w1)
+        stop = boundaries[last - 1]
+        args = (padded[start:stop], w1, w2, ends[first:last] - start, activation)
+        if torch.is_grad_enabled():
+            piece = checkpoint(_tile, *args, use_reentrant=False, preserve_rng_state=False)
+        else:
+            piece = _tile(*args)
+        pieces.append(piece)
+        first, start = last, stop
+    rows = torch.cat(pieces)
     real = rows.index_select(0, inverse).view(len(x), -1, x.size(-1))
     return (real.float() * probs.unsqueeze(-1)).sum(1).to(x.dtype)
 
 
 def _experts(self, x):
     from inference.model.magi2 import swiglu7
-    from torch.utils.checkpoint import checkpoint
 
     seq = x.reshape(len(x), self.num_heads, self.d_head)
     heads = _Exchange.apply(seq, self.seq_group, True)
@@ -127,17 +161,8 @@ def _experts(self, x):
     result = []
     for h in range(self.local_heads):
         rows = slice(h * self.num_experts, (h + 1) * self.num_experts)
-        # Recompute only one head's expanded top-k intermediates at a time.
-        out = checkpoint(
-            expert_forward,
-            heads[:, h],
-            scores[h],
-            indices[h],
-            self.W_gate_up[rows],
-            self.W_down[rows],
-            swiglu7,
-            use_reentrant=False,
-            preserve_rng_state=False,
+        out = expert_forward(
+            heads[:, h], scores[h], indices[h], self.W_gate_up[rows], self.W_down[rows], swiglu7
         )
         result.append(out)
     return _Exchange.apply(torch.stack(result, 1), self.seq_group, False).flatten(1)

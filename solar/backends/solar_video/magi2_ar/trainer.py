@@ -17,7 +17,7 @@ from .backbone import Backbone, synchronize_gradients
 from .catalog import Catalog
 from .config import validate
 from .objective import local_losses
-from .packing import prepare
+from .packing import AUDIO_FPS, prepare
 
 
 def _empty(path):
@@ -192,11 +192,14 @@ def run_training(config):
         if start >= train["max_steps"]:
             raise ValueError("no remaining updates")
         for index in range(start, train["max_steps"]):
+            torch.cuda.reset_peak_memory_stats()
             timer = time.monotonic()
             step = index + 1
             optimizer.zero_grad(set_to_none=True)
             args = _sample(catalog, mesh, config, index)
             batch = prepare(*args)
+            if index == start and not local:
+                print("window", batch.ends, "history", batch.history, flush=True)
             blank = (
                 _unconditional(model, batch, prepare(*args, empty=empty))
                 if empty is not None
@@ -206,6 +209,8 @@ def run_training(config):
             losses = local_losses(pred, blank, batch, local, cfg)
             weight = train["audio_loss_weight"]
             loss = losses[0] + weight * losses[1]
+            if index == start and not dist.get_rank():
+                print("backward", step, flush=True)
             loss.backward()
             norms = synchronize_gradients(model, opt["gradient_clip"])
             stats = torch.cat((loss.detach()[None], losses.detach())) / dp
@@ -214,10 +219,22 @@ def run_training(config):
                 raise FloatingPointError("non-finite training loss")
             lr = opt["learning_rate"] * min(1.0, step / max(1, opt["warmup_steps"]))
             optimizer.param_groups[0]["lr"] = lr
+            if index == start and not dist.get_rank():
+                print("optimizer", step, norms, flush=True)
             optimizer.step()
+            peak = torch.tensor(torch.cuda.max_memory_allocated(), device="cuda")
+            dist.all_reduce(peak, op=dist.ReduceOp.MAX)
+            if not local:
+                info = torch.tensor(
+                    [batch.ends[-1], len(batch.ends), batch.history, int((batch.mod == 1).sum())],
+                    device="cuda",
+                )
+                windows = torch.empty(dp * len(info), device="cuda", dtype=info.dtype)
+                dist.all_gather_into_tensor(windows, info, group=mesh["dp"].get_group())
             torch.cuda.synchronize()
             dist.barrier()
             if dist.get_rank() == 0:
+                tokens, chunks, histories, audio_steps = windows.view(dp, -1).T.tolist()
                 print(
                     json.dumps(
                         dict(
@@ -230,7 +247,11 @@ def run_training(config):
                             router=norms[2],
                             lr=lr,
                             seconds=time.monotonic() - timer,
-                            peak_gib=torch.cuda.max_memory_allocated() / 2**30,
+                            peak_gib=peak.item() / 2**30,
+                            replica_tokens=tokens,
+                            replica_chunks=chunks,
+                            replica_histories=histories,
+                            replica_seconds=[round(x / AUDIO_FPS, 3) for x in audio_steps],
                             history=batch.history,
                             window_start=batch.start,
                             chunks=len(batch.ends),

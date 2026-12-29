@@ -144,7 +144,12 @@ class Backbone(nn.Module):
         x = torch.cat((t.to(x.dtype), x[:, t.size(1) :]), dim=1)[ctx.perm]
         for layer in self.layers:
             if torch.is_grad_enabled():
-                x = checkpoint(layer, x, rope, ctx, use_reentrant=False, preserve_rng_state=False)
+                # Checkpoint inputs include all residual streams. Stage these in
+                # pinned host memory, keeping GPU usage independent of depth.
+                with torch.autograd.graph.save_on_cpu(pin_memory=True):
+                    x = checkpoint(
+                        layer, x, rope, ctx, use_reentrant=False, preserve_rng_state=False
+                    )
             else:
                 x = layer(x, rope, ctx)
         return self.post(x[ctx.inv_perm], mod)
