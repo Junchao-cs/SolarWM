@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import MethodType
 from unittest.mock import patch
 
 import torch
@@ -11,6 +12,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from .memory import pack_residual, streamed_block, unpack_residual
 from .parallel import adapt_model
 
 
@@ -73,13 +75,14 @@ def _load_slice(root, key, target, source_dtype, mesh, owner):
 
 
 class Backbone(nn.Module):
-    def __init__(self, mesh, config_path, root):
+    def __init__(self, mesh, config_path, root, *, stream=False):
         super().__init__()
         from inference.common.magi2_config import load_config
         from inference.infra import parallel
         from inference.model import magi2 as native
         from torch.distributed.fsdp import fully_shard
 
+        self.stream = stream
         self.mesh = mesh
         self.sp = mesh["sp"].size()
         self.rank = mesh["sp"].get_local_rank()
@@ -93,7 +96,7 @@ class Backbone(nn.Module):
             patch.object(parallel, "rank", lambda: self.rank),
         ):
             core = native.Magi2Transformer(cfg)
-        adapt_model(core, native, self.group)
+        adapt_model(core, native, self.group, stream=stream)
         root = Path(root)
         index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
         if set(index) != set(core.state_dict()):
@@ -123,6 +126,8 @@ class Backbone(nn.Module):
         self.pre.rope.reset_buffers()
         self.layers = nn.ModuleList()
         for i, layer in enumerate(core.block.layers):
+            if stream:
+                layer.forward = MethodType(streamed_block, layer)
             self.layers.append(materialize(layer, f"block.layers.{i}", True))
             if not dist.get_rank():
                 print("loaded layer", i + 1, "of", len(core.block.layers), flush=True)
@@ -151,7 +156,12 @@ class Backbone(nn.Module):
             if torch.is_grad_enabled():
                 # Checkpoint inputs include all residual streams. Stage these in
                 # pinned host memory, keeping GPU usage independent of depth.
-                with torch.autograd.graph.save_on_cpu(pin_memory=True):
+                offload = (
+                    torch.autograd.graph.saved_tensors_hooks(pack_residual, unpack_residual)
+                    if self.stream
+                    else torch.autograd.graph.save_on_cpu(pin_memory=True)
+                )
+                with offload:
                     x = checkpoint(
                         layer, x, rope, ctx, use_reentrant=False, preserve_rng_state=False
                     )

@@ -35,8 +35,10 @@ train:
   gradient_accumulation_steps: 1
   global_batch_size: auto
   max_steps: 1000
+  stream_activations: true
   sequence_packing:
-    max_tokens_per_rank: 16384
+    max_tokens_per_rank: 92160
+    initial_token_budgets: []
   video_timestep_shift: 7.0
   audio_loss_weight: 1.0
   coupled_av_timesteps: true

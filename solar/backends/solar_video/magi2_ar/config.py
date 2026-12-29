@@ -72,6 +72,16 @@ def validate(config):
         min(cfg["scale"], cfg["audio_scale"]) >= 1 and 0 <= cfg["sigma_min"] <= 1,
         "valid inverse guidance",
     )
+    require(type(train.get("stream_activations", False)) is bool, "boolean stream_activations")
+    limits = train["sequence_packing"].get("initial_token_budgets", [])
+    require(
+        isinstance(limits, list)
+        and all(
+            type(n) is int and 0 < n <= train["sequence_packing"]["max_tokens_per_rank"]
+            for n in limits
+        ),
+        "positive initial token budgets within the per-rank maximum",
+    )
     opt = train["optimizer"]
     require(
         opt["learning_rate"] > 0 and opt["gradient_clip"] > 0 and opt["warmup_steps"] >= 0,

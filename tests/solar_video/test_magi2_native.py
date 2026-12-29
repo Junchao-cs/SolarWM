@@ -122,7 +122,8 @@ def test_routing_and_uneven_shards():
         assert [j for a, b in spans for j in range(a, b)] == list(range(rows))
 
 
-def test_tiled_expert_output_and_all_gradients(monkeypatch):
+@pytest.mark.parametrize("combine_rows", [0, 3])
+def test_tiled_expert_output_and_all_gradients(monkeypatch, combine_rows):
     from solar.backends.solar_video.magi2_ar.parallel import expert_forward, expert_tiles
 
     assert expert_tiles([8, 16, 48, 56, 64], 16) == [2, 1, 2]
@@ -144,7 +145,9 @@ def test_tiled_expert_output_and_all_gradients(monkeypatch):
         a, b = x.chunk(2, -1)
         return a.sigmoid() * b
 
-    actual = expert_forward(x, probs, ids, up, down, activation, tile_rows=8)
+    actual = expert_forward(
+        x, probs, ids, up, down, activation, tile_rows=8, combine_rows=combine_rows
+    )
     hidden = activation(torch.einsum("si,skhi->skh", x, up[ids]))
     ref = torch.einsum("sk,skh,skih->si", probs, hidden, down[ids])
     torch.testing.assert_close(actual, ref)
@@ -186,3 +189,82 @@ def test_condition_queries_cannot_read_media_or_future_conditions():
     v.grad.zero_()
     out[4].sum().backward()
     assert not v.grad[6:].any() and v.grad[2].abs().sum() > 0
+
+
+def test_host_slab_round_trip_and_optimizer_equivalence():
+    from solar.backends.solar_video.magi2_ar.memory import (
+        move_moments,
+        pack_residual,
+        unpack_residual,
+    )
+
+    x = torch.randn(19, 23, dtype=torch.bfloat16).T
+    packed = pack_residual(x, 64)
+    assert torch.equal(unpack_residual(packed), x)
+    a = torch.nn.Parameter(torch.randn(16, 32))
+    b = torch.nn.Parameter(a.detach().clone())
+    left, right = (torch.optim.AdamW([p], lr=1e-4, fused=True) for p in (a, b))
+    for _ in range(3):
+        a.grad = torch.randn_like(a)
+        b.grad = a.grad.clone()
+        left.step()
+        move_moments(right, to_cpu=False)
+        right.step()
+        move_moments(right, to_cpu=True)
+        assert torch.equal(a, b)
+
+
+def test_memory_probe_limits_resume_without_mutating_the_recipe():
+    from solar.backends.solar_video.magi2_ar.trainer import step_config
+
+    _, _, cfg = example()
+    cfg["train"]["stream_activations"] = True
+    packing = cfg["train"]["sequence_packing"]
+    packing["initial_token_budgets"] = [1000, 2000]
+    backend = SolarVideoBackend()
+    backend.validate_config(cfg)
+    assert [
+        step_config(cfg, i)["train"]["sequence_packing"]["max_tokens_per_rank"] for i in range(4)
+    ] == [1000, 2000, packing["max_tokens_per_rank"], packing["max_tokens_per_rank"]]
+    packing["initial_token_budgets"] = [0]
+    with pytest.raises(ConfigurationError):
+        backend.validate_config(cfg)
+
+
+def test_tiled_residual_uses_original_branch_and_preserves_gradients():
+    from types import SimpleNamespace
+
+    from solar.backends.solar_video.magi2_ar.memory import _mix
+
+    class Mixer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor([1.0, 2.0, 3.0]))
+
+        def pre(self, x, ctx):
+            weights = self.scale.repeat_interleave(torch.tensor(ctx.sizes))
+            v = x.mean(1)
+            return v.sin(), v.cos(), v * weights[:, None]
+
+        @staticmethod
+        def post(x, y, h, r):
+            return x * r[:, None, :] + (y * h)[:, None, :]
+
+    class FullSequence(torch.nn.Linear):
+        def forward(self, x, ctx):
+            assert len(x) == sum(ctx.sizes) == 13
+            return super().forward(x).cumsum(dim=0)
+
+    x = torch.randn(13, 4, 8, requires_grad=True)
+    mixer = Mixer()
+    fn = FullSequence(8, 8)
+    ctx = SimpleNamespace(sizes=[8, 2, 3])
+    h, r, v = mixer.pre(x, ctx)
+    ref = mixer.post(x, fn(v, ctx), h, r)
+    actual = _mix(mixer, fn, x, ctx, (ctx,), 3)
+    torch.testing.assert_close(actual, ref)
+    tensors = (x, *mixer.parameters(), *fn.parameters())
+    first = torch.autograd.grad(ref.square().sum(), tensors)
+    second = torch.autograd.grad(actual.square().sum(), tensors)
+    for a, b in zip(first, second, strict=True):
+        torch.testing.assert_close(a, b, atol=2e-5, rtol=1e-5)

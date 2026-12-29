@@ -474,6 +474,8 @@ def _sp2_stage1_worker(rank: int, port: int, pad_extra: int, out_file: str) -> N
                 },
                 out_file,
             )
+        # Keep both peers alive until rank zero has serialized the gradients.
+        dist.barrier()
     finally:
         reset_sequence_parallel()
         dist.destroy_process_group()

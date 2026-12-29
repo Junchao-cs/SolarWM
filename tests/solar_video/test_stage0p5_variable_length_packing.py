@@ -314,6 +314,8 @@ def _sp2_worker(
                 },
                 out_file,
             )
+        # Keep both peers alive until rank zero has serialized the gradients.
+        dist.barrier()
     finally:
         reset_sequence_parallel()
         dist.destroy_process_group()

@@ -145,11 +145,50 @@ def _tile(x, up, down, offsets, activation):
     return torch._grouped_mm(hidden, down.transpose(1, 2), offs=offsets)
 
 
-def expert_forward(x, probs, ids, up, down, activation, tile_rows=65536):
+class _CombineRoutes(torch.autograd.Function):
+    """Restore original top-k order and sum in FP32 in bounded token tiles."""
+
+    @staticmethod
+    def forward(ctx, rows, probs, inverse, tile):
+        ctx.save_for_backward(rows, probs, inverse)
+        ctx.tile = tile
+        result = rows.new_empty(len(probs), rows.size(-1))
+        indices = inverse.view_as(probs)
+        for lo in range(0, len(probs), tile):
+            sl = slice(lo, lo + tile)
+            selected = rows.index_select(0, indices[sl].flatten()).view(*probs[sl].shape, -1)
+            result[sl] = (selected.float() * probs[sl].unsqueeze(-1)).sum(1).to(rows.dtype)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        rows, probs, inverse = ctx.saved_tensors
+        indices = inverse.view_as(probs)
+        drows = torch.zeros_like(rows)
+        dprobs = torch.empty_like(probs)
+        for lo in range(0, len(probs), ctx.tile):
+            sl = slice(lo, lo + ctx.tile)
+            index = indices[sl].flatten()
+            selected = rows.index_select(0, index).view(*probs[sl].shape, -1)
+            dy = grad[sl].float().unsqueeze(1)
+            dprobs[sl] = (selected.float() * dy).sum(-1)
+            # Every route owns a distinct slot. Leave alignment holes zero.
+            drows.index_copy_(0, index, (dy * probs[sl].unsqueeze(-1)).flatten(0, 1).to(rows.dtype))
+        return drows, dprobs, None, None
+
+
+def expert_forward(x, probs, ids, up, down, activation, tile_rows=65536, combine_rows=0):
     order, slots, inverse, ends = expert_layout(ids, len(up))
     boundaries = ends.tolist()
-    padded = x.new_zeros((boundaries[-1], x.size(-1)))
-    padded.index_copy_(0, slots, x.index_select(0, order // ids.size(-1)))
+    if combine_rows:
+        # Gather padding from a single constant row instead of materializing
+        # all unpadded routes and a second full-size workspace.
+        source = order.new_full((boundaries[-1],), len(x))
+        source[slots] = order // ids.size(-1)
+        padded = F.pad(x, (0, 0, 0, 1)).index_select(0, source)
+    else:
+        padded = x.new_zeros((boundaries[-1], x.size(-1)))
+        padded.index_copy_(0, slots, x.index_select(0, order // ids.size(-1)))
     sizes = expert_tiles(boundaries, tile_rows)
     pieces = []
     start = first = 0
@@ -164,6 +203,8 @@ def expert_forward(x, probs, ids, up, down, activation, tile_rows=65536):
         pieces.append(piece)
         first, start = last, stop
     rows = torch.cat(pieces)
+    if combine_rows:
+        return _CombineRoutes.apply(rows, probs, inverse, combine_rows)
     real = rows.index_select(0, inverse).view(len(x), -1, x.size(-1))
     return (real.float() * probs.unsqueeze(-1)).sum(1).to(x.dtype)
 
@@ -177,19 +218,32 @@ def _experts(self, x):
     result = []
     for h in range(self.local_heads):
         rows = slice(h * self.num_experts, (h + 1) * self.num_experts)
-        out = expert_forward(
-            heads[:, h], scores[h], indices[h], self.W_gate_up[rows], self.W_down[rows], swiglu7
+        args = (
+            heads[:, h],
+            scores[h],
+            indices[h],
+            self.W_gate_up[rows],
+            self.W_down[rows],
+            swiglu7,
+            65536,
+            self.combine_rows,
         )
+        if self.combine_rows and torch.is_grad_enabled():
+            # Keep at most one head of routed rows live during backward.
+            out = checkpoint(expert_forward, *args, use_reentrant=False, preserve_rng_state=False)
+        else:
+            out = expert_forward(*args)
         result.append(out)
     return _Exchange.apply(torch.stack(result, 1), self.seq_group, False).flatten(1)
 
 
-def adapt_model(model, native, group):
+def adapt_model(model, native, group, *, stream=False):
     for module in model.modules():
         if isinstance(module, native.GroupedLinear):
             module.forward = MethodType(_linear, module)
         elif isinstance(module, native.Attention):
             module.forward = MethodType(_attention, module)
         elif isinstance(module, native.MultiHeadMoE):
+            module.combine_rows = 8192 if stream else 0
             module.seq_group = group
             module.forward = MethodType(_experts, module)

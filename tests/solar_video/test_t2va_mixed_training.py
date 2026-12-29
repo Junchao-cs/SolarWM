@@ -318,6 +318,8 @@ def _sp2_mixed_stage0p5_worker(rank: int, port: int, out_file: str) -> None:
                 },
                 out_file,
             )
+        # Keep both peers alive until rank zero has serialized the gradients.
+        dist.barrier()
     finally:
         reset_sequence_parallel()
         dist.destroy_process_group()

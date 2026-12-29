@@ -16,6 +16,8 @@ from torch.distributed.device_mesh import init_device_mesh
 from .backbone import Backbone, synchronize_gradients
 from .catalog import Catalog
 from .config import validate
+from .memory import local as local_tensor
+from .memory import move_moments
 from .objective import local_losses
 from .packing import AUDIO_FPS, prepare
 
@@ -109,8 +111,8 @@ def _checkpoint(folder, model, optimizer, step, signature):
         slot = optimizer.state[param]
         state[name] = (
             param.to_local(),
-            slot["exp_avg"].to_local(),
-            slot["exp_avg_sq"].to_local(),
+            local_tensor(slot["exp_avg"]),
+            local_tensor(slot["exp_avg_sq"]),
             slot["step"],
         )
     tmp = path.with_suffix(".partial")
@@ -160,6 +162,43 @@ def _restore(folder, model, optimizer, signature):
     return record["step"]
 
 
+def step_config(config, index):
+    """Optional per-step memory probes. Preserve the signed configuration for resume."""
+    train = config["train"]
+    packing = train["sequence_packing"]
+    budgets = packing.get("initial_token_budgets", [])
+    if index >= len(budgets):
+        return config
+    effective = {**packing, "max_tokens_per_rank": budgets[index]}
+    return {**config, "train": {**train, "sequence_packing": effective}}
+
+
+def _history_norm(batch, group):
+    end = batch.ends[batch.history - 1] if batch.history else 0
+    grad = batch.x.grad[:end]
+    value = grad.norm().double().square()
+    dist.all_reduce(value, group=group)
+    return value.sqrt().item()
+
+
+def _record_windows(batch, mesh, grad):
+    if mesh["sp"].get_local_rank():
+        return None
+    # Both the index in the source and the clean/noisy boundary are zero based.
+    steps = int((batch.mod == 1).sum())
+    frames = int((batch.mod[: batch.ends[-1]] == 0).sum())
+    spatial = int(batch.coords[0, 5] * batch.coords[0, 6])
+    video_frames = 4 * (frames // spatial) - (3 if batch.start == 0 else 0)
+    info = torch.tensor(
+        [batch.ends[-1], len(batch.ends), batch.history, batch.start, steps, video_frames, grad],
+        device="cuda",
+        dtype=torch.float64,
+    )
+    windows = torch.empty(mesh["dp"].size() * len(info), device="cuda", dtype=info.dtype)
+    dist.all_gather_into_tensor(windows, info, group=mesh["dp"].get_group())
+    return windows.view(-1, len(info))
+
+
 def run_training(config):
     validate(config)
     train = config["train"]
@@ -186,8 +225,12 @@ def run_training(config):
             raise ValueError("configuration or dataset disagrees across ranks")
         cfg = train["inverse_cfg"]
         empty = _empty(config["data"]["empty_text_path"]) if cfg["enabled"] else None
+        stream = train.get("stream_activations", False)
         model = Backbone(
-            mesh, config["model"]["architecture_config"], config["model"]["checkpoint_path"]
+            mesh,
+            config["model"]["architecture_config"],
+            config["model"]["checkpoint_path"],
+            stream=stream,
         )
         optimizer = torch.optim.AdamW(
             model.parameters(),
@@ -199,6 +242,8 @@ def run_training(config):
         )
         ckpt = config["checkpoint"]
         start = _restore(ckpt["resume"], model, optimizer, signature) if ckpt["resume"] else 0
+        if stream and start:
+            move_moments(optimizer, to_cpu=True)
         if start >= train["max_steps"]:
             raise ValueError("no remaining updates")
         for index in range(start, train["max_steps"]):
@@ -206,22 +251,30 @@ def run_training(config):
             timer = time.monotonic()
             step = index + 1
             optimizer.zero_grad(set_to_none=True)
-            args = _sample(catalog, mesh, config, index)
+            actual = step_config(config, index)
+            args = _sample(catalog, mesh, actual, index)
             batch = prepare(*args, empty_length=len(empty) if empty is not None else 0)
-            if index == start and not local:
+            if (index == start or stream) and not local:
                 print("window", batch.ends, "history", batch.history, flush=True)
             blank = (
                 _unconditional(model, batch, prepare(*args, empty=empty))
                 if empty is not None
                 else None
             )
+            if stream:
+                batch.x.requires_grad_(True)
+            if stream and not dist.get_rank():
+                print("conditional", step, flush=True)
             pred = model(batch)
+            forward_peak = torch.cuda.max_memory_allocated()
             losses = local_losses(pred, blank, batch, local, cfg)
             weight = train["audio_loss_weight"]
             loss = losses[0] + weight * losses[1]
-            if index == start and not dist.get_rank():
+            if (index == start or stream) and not dist.get_rank():
                 print("backward", step, flush=True)
             loss.backward()
+            backward_peak = torch.cuda.max_memory_allocated()
+            history_grad = _history_norm(batch, group) if stream else 0.0
             norms = synchronize_gradients(model, opt["gradient_clip"])
             stats = torch.cat((loss.detach()[None], losses.detach())) / dp
             dist.all_reduce(stats)
@@ -229,22 +282,33 @@ def run_training(config):
                 raise FloatingPointError("non-finite training loss")
             lr = opt["learning_rate"] * min(1.0, step / max(1, opt["warmup_steps"]))
             optimizer.param_groups[0]["lr"] = lr
-            if index == start and not dist.get_rank():
+            if (index == start or stream) and not dist.get_rank():
                 print("optimizer", step, norms, flush=True)
+            if stream:
+                move_moments(optimizer, to_cpu=False)
             optimizer.step()
-            peak = torch.tensor(torch.cuda.max_memory_allocated(), device="cuda")
-            dist.all_reduce(peak, op=dist.ReduceOp.MAX)
-            if not local:
-                info = torch.tensor(
-                    [batch.ends[-1], len(batch.ends), batch.history, int((batch.mod == 1).sum())],
-                    device="cuda",
-                )
-                windows = torch.empty(dp * len(info), device="cuda", dtype=info.dtype)
-                dist.all_gather_into_tensor(windows, info, group=mesh["dp"].get_group())
+            if stream:
+                move_moments(optimizer, to_cpu=True)
+            mem = torch.tensor(
+                [
+                    forward_peak,
+                    backward_peak,
+                    torch.cuda.max_memory_allocated(),
+                    torch.cuda.max_memory_reserved(),
+                ],
+                device="cuda",
+            )
+            peaks = torch.empty(dist.get_world_size() * len(mem), device="cuda", dtype=mem.dtype)
+            dist.all_gather_into_tensor(peaks, mem)
+            windows = _record_windows(batch, mesh, history_grad)
             torch.cuda.synchronize()
             dist.barrier()
             if dist.get_rank() == 0:
-                tokens, chunks, histories, audio_steps = windows.view(dp, -1).T.tolist()
+                tokens, chunks, histories, starts, audio_steps, video_frames = (
+                    windows[:, :6].long().T.tolist()
+                )
+                by_rank = (peaks.reshape(-1, 4).double() / 2**30).T.tolist()
+                elapsed = time.monotonic() - timer
                 print(
                     json.dumps(
                         dict(
@@ -256,8 +320,23 @@ def run_training(config):
                             experts=norms[1],
                             router=norms[2],
                             lr=lr,
-                            seconds=time.monotonic() - timer,
-                            peak_gib=peak.item() / 2**30,
+                            seconds=elapsed,
+                            peak_gib=max(by_rank[2]),
+                            tokens_per_second=sum(tokens) / elapsed,
+                            per_rank_limit=actual["train"]["sequence_packing"][
+                                "max_tokens_per_rank"
+                            ],
+                            replica_starts=starts,
+                            replica_video_frames=video_frames,
+                            history_grad=windows[:, 6].tolist() if stream else None,
+                            rank_peak_gib={
+                                key: [round(x, 3) for x in values]
+                                for key, values in zip(
+                                    ["forward", "backward", "step", "reserved"],
+                                    by_rank,
+                                    strict=True,
+                                )
+                            },
                             replica_tokens=tokens,
                             replica_chunks=chunks,
                             replica_histories=histories,

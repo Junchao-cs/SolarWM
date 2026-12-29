@@ -70,3 +70,29 @@ the restored step. Persist every rank's files when using node-local storage.
 Validate a full optimizer update, checkpoint replay, memory headroom and
 generation quality on the target hardware before relying on a long run.
 This recipe does not provide a sampling pipeline or camera control.
+
+## Long windows
+
+The long-window recipe sets `train.stream_activations` to true. It keeps the
+same attention function, routed top-k and loss mask. Token-local residual
+operations use tiles with modality counts clipped to each tile. The sequence
+branch receives the whole sequence. Each expert retains one weight-gradient
+reduction. Only the weighted output sum is split along tokens. Checkpoint
+recomputation keeps gradient paths through the clean history. Floating-point
+sums for the residual mixing parameters may differ by rounding.
+
+Budget for pinned memory on all local GPUs. For a transformer with 40 layers,
+four residual streams and width 6144, a full allocation of 92,160 tokens per
+rank costs about 169 GiB of BF16 checkpoint inputs per GPU, plus slab rounding,
+host memory for two FP32 Adam moments and input data. The optimizer performs
+the same fused GPU update, temporarily moving the moments back to the GPU.
+The token cap is a capacity target, not a guarantee of available memory.
+
+For a staged memory check, set `train.sequence_packing.initial_token_budgets`
+to a list of per-rank limits. Entry zero applies to the first update. After
+the last entry, the configured maximum applies. These are normal updates with
+the usual sample cursor, and resume uses the restored global step. An empty
+list uses the maximum immediately. Logs include peaks by rank, supervised
+window boundaries, video frame counts, audio durations and gradients of
+the loss with respect to the clean history input when streaming is enabled.
+A full-length check requires multiple updates with the actual long windows.
