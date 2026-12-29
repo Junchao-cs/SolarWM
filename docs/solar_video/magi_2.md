@@ -42,13 +42,16 @@ torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 Sequence and expert parallelism share eight ranks. DP shards each head-local
 model before weight materialization. Each replica samples one source per update.
-Choose a token budget that fits at least a full chunk. A 4-second fixed grid is
+Choose a token budget that fits at least a full chunk. A 5-second fixed grid is
 the default. Variable chunks use consecutive original cuts and configurable
 preferred durations. The first plane represents one frame, then four frames
 per latent. All media retain absolute times in the window. Each chunk sees
 the caption prefix through the current shot, clean prior chunks and any
 earlier noised chunks. Its future is masked. The first target is uniform
-over the window, including index zero.
+over the window, including index zero. SolarVideo upgraded DF supervises the entire
+noisy suffix. Each chunk draws one time shared by video and audio before
+applying the native shifts (7 and 3). Longer clips use the largest sequence of
+whole chunks that fits at the selected start.
 
 The velocity target is noise minus clean data. Inverse guidance uses scale
 two for both modalities above their shifted noise threshold, with a detached

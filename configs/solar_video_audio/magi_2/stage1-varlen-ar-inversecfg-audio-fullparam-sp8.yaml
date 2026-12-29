@@ -18,7 +18,7 @@ data:
   window_sampling: rotate
   chunking:
     mode: fixed
-    duration_sec: 4.0
+    duration_sec: 5.0
     min_duration_sec: 10.0
     max_duration_sec: 15.0
   seed: 42
@@ -29,15 +29,18 @@ distributed:
 train:
   stage: stage1
   causal_mode: teacher_forcing
+  forcing_mode: upgraded_df
   objective: flow_matching
   micro_batch_size: 1
   gradient_accumulation_steps: 1
   global_batch_size: auto
   max_steps: 1000
-  max_tokens_per_rank: 12800
-  video_shift: 7.0
-  video_weight: 0.7
-  audio_shift: 3.0
+  sequence_packing:
+    max_tokens_per_rank: 16384
+  video_timestep_shift: 7.0
+  audio_loss_weight: 1.0
+  coupled_av_timesteps: true
+  audio_timestep_shift: 3.0
   inverse_cfg:
     enabled: true
     scale: 2.0

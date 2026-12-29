@@ -91,7 +91,7 @@ def select_window(data, meta, epoch, config):
         config["data"]["seed"],
         meta["source_sha256"],
         epoch,
-        config["train"]["max_tokens_per_rank"] * sp,
+        config["train"]["sequence_packing"]["max_tokens_per_rank"] * sp,
         "stage1",
         "upgraded_df",
         (1, 1, 1),
@@ -150,7 +150,7 @@ def prepare(data, meta, epoch, config, seed, empty=None):
         v1, a1 = spec.video_ends[i], spec.audio_ends[i]
         prompt = text[: spec.text_lengths[i]] if empty is None else empty
         u = (
-            torch.rand((), generator=gen, device=device).clamp(0.001, 0.999)
+            torch.rand((), generator=gen, device=device).clamp_min(torch.finfo(torch.float32).eps)
             if i - start >= history
             else torch.zeros((), device=device)
         )
@@ -169,8 +169,8 @@ def prepare(data, meta, epoch, config, seed, empty=None):
         )
         sigmas.extend(
             (
-                shift_sigma(u, train["video_shift"]).expand(len(v)),
-                shift_sigma(u, train["audio_shift"]).expand(len(a)),
+                shift_sigma(u, train["video_timestep_shift"]).expand(len(v)),
+                shift_sigma(u, train["audio_timestep_shift"]).expand(len(a)),
                 v.new_zeros(p),
             )
         )

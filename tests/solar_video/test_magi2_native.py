@@ -36,6 +36,8 @@ def example():
 def test_magi2_config_uses_sp_once():
     _, _, cfg = example()
     assert cfg["train"]["global_batch_size"] == 3
+    assert cfg["data"]["chunking"]["duration_sec"] == 5
+    assert cfg["train"]["forcing_mode"] == "upgraded_df"
     backend = SolarVideoBackend()
     backend.validate_config(cfg)
     cfg["distributed"]["expert_parallel_size"] = 16
@@ -60,15 +62,16 @@ def test_native_direction_padding_and_prompt_alignment():
     # A unit clean latent must be recovered by the native descending-sigma Euler update.
     recovered = b.x - b.sigma[:, None] * b.target
     torch.testing.assert_close(recovered[media(b), :48], torch.ones_like(recovered[media(b), :48]))
-    assert (b.mod[: b.ends[0]] == 2).sum() == 6
+    assert (b.mod[: b.ends[0]] == 2).sum() == 10
     assert 0 in {prepare(data, meta, 0, cfg, k).history for k in range(5)}
 
 
 def test_rotating_windows_and_variable_cuts():
     data, meta, cfg = example()
-    cfg["train"]["max_tokens_per_rank"] = 40
+    cfg["data"]["chunking"]["duration_sec"] = 4.0
+    cfg["train"]["sequence_packing"]["max_tokens_per_rank"] = 40
     assert {select_window(data, meta, k, cfg)[2] for k in range(3)} == {0, 1, 2}
-    cfg["train"]["max_tokens_per_rank"] = 200
+    cfg["train"]["sequence_packing"]["max_tokens_per_rank"] = 200
     cfg["data"]["chunking"].update(mode="variable", min_duration_sec=3.0, max_duration_sec=5.0)
     spec, _, _, _ = select_window(data, meta, 0, cfg)
     assert spec.video_ends == (26, 51, 76)

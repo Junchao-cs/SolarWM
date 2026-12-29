@@ -204,8 +204,8 @@ def run_training(config):
             )
             pred = model(batch)
             losses = local_losses(pred, blank, batch, local, cfg)
-            weight = train["video_weight"]
-            loss = weight * losses[0] + (1 - weight) * losses[1]
+            weight = train["audio_loss_weight"]
+            loss = losses[0] + weight * losses[1]
             loss.backward()
             norms = synchronize_gradients(model, opt["gradient_clip"])
             stats = torch.cat((loss.detach()[None], losses.detach())) / dp

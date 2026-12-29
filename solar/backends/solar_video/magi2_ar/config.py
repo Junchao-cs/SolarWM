@@ -42,7 +42,9 @@ def validate(config):
         "SP=EP=8 and multiple data parallel replicas",
     )
     require(
-        train["stage"] == "stage1"
+        train.get("forcing_mode") == "upgraded_df"
+        and train["coupled_av_timesteps"] is True
+        and train["stage"] == "stage1"
         and train["objective"] == "flow_matching"
         and train["causal_mode"] == "teacher_forcing",
         "Stage 1 teacher forcing",
@@ -55,15 +57,15 @@ def validate(config):
     require(
         min(
             train["max_steps"],
-            train["max_tokens_per_rank"],
+            train["sequence_packing"]["max_tokens_per_rank"],
             config["checkpoint"]["interval"],
-            train["video_shift"],
-            train["audio_shift"],
+            train["video_timestep_shift"],
+            train["audio_timestep_shift"],
         )
         > 0,
         "positive budget, shifts and intervals",
     )
-    require(0 < train["video_weight"] < 1, "both video and audio supervision")
+    require(train["audio_loss_weight"] > 0, "both video and audio supervision")
     cfg = train["inverse_cfg"]
     require(not cfg["enabled"] or data.get("empty_text_path"), "an empty prompt for inverse CFG")
     require(
