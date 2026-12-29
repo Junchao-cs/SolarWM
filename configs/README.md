@@ -1,8 +1,7 @@
 # Configurations
 
-| Directory | Task | Guide |
+| Directory | Task | Inference guide |
 | --- | --- | --- |
-| [`solar_video_audio/`](solar_video_audio/) | Train [MiniMax-H3](solar_video_audio/minimax_h3/) on variable-length video and stereo audio without camera inputs. | [solar_video training](../docs/solar_video/README.md) |
 | [`solar_renderer/`](solar_renderer/) | Render a scene from a structure video and a prompt. | [SolarRenderer](../docs/solar_renderer/inference.md) |
 | [`solar_wm/`](solar_wm/) | Generate camera-controlled video without audio. | [SolarWM](../docs/solar_wm/quickstart.md#5-run-stage2-inference) |
 | [`solar_wm_audio/`](solar_wm_audio/) | Generate camera-controlled video with stereo audio. | [SolarWM-Lite](../docs/solar_wm_audio/inference.md) |
@@ -23,19 +22,6 @@ With the default `world_size=8`, two sequences run in parallel.
 Set model, data and output paths in a local copy or override them at launch with `--set key=value`.
 
 ## Browse configurations
-
-<details>
-<summary><strong>solar_video</strong> · Text and image conditioning with stereo audio</summary>
-
-The [seven MiniMax-H3 recipes](solar_video_audio/minimax_h3/) use preencoded audio
-and video with online text encoding. All three stages default to 70% text-only
-conditioning and 30% first-frame conditioning. Set `data.shot_mode=multi` for
-shot captions and `data.chunking.mode=variable` to group whole shots. The default
-uses one prompt per clip and five-second segments. See the
-[shard format and examples](../docs/solar_video/README.md#choose-prompts-and-segment-lengths)
-before switching modes.
-
-</details>
 
 <details>
 <summary><strong>SolarRenderer</strong> · Structure control and four-step sampling</summary>
