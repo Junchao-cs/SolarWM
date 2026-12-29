@@ -268,3 +268,39 @@ def test_tiled_residual_uses_original_branch_and_preserves_gradients():
     second = torch.autograd.grad(actual.square().sum(), tensors)
     for a, b in zip(first, second, strict=True):
         torch.testing.assert_close(a, b, atol=2e-5, rtol=1e-5)
+
+
+def test_hot_expert_only_tiles_activation(monkeypatch):
+    from solar.backends.solar_video.magi2_ar.parallel import expert_forward
+
+    def grouped(x, weight, *, offs):
+        ends = offs.tolist()
+        return torch.cat(
+            [x[a:b] @ w for a, b, w in zip([0, *ends[:-1]], ends, weight, strict=True)]
+        )
+
+    monkeypatch.setattr(torch, "_grouped_mm", grouped, raising=False)
+    torch.manual_seed(123)
+    ids = torch.tensor([[0, 1]] * 129)
+    x = torch.randn(129, 8, dtype=torch.bfloat16, requires_grad=True)
+    probs = torch.rand(129, 2, requires_grad=True)
+    up = torch.randn(2, 32, 8, dtype=x.dtype, requires_grad=True)
+    down = torch.randn(2, 8, 16, dtype=x.dtype, requires_grad=True)
+    seen = []
+
+    def activate(chunk):
+        seen.append(len(chunk))
+        a, b = chunk.float().chunk(2, dim=-1)
+        return a.sigmoid() * b
+
+    args = (x, probs, ids, up, down, activate)
+    params = (x, probs, up, down)
+    ref = expert_forward(*args, tile_rows=4096, combine_rows=32)
+    ref_grads = torch.autograd.grad(ref.float().square().mean(), params)
+    seen.clear()
+    out = expert_forward(*args, tile_rows=32, combine_rows=32)
+    grads = torch.autograd.grad(out.float().square().mean(), params)
+    assert max(seen) <= 32
+    assert torch.equal(out, ref)
+    for actual, expected in zip(grads, ref_grads, strict=True):
+        assert torch.equal(actual, expected)

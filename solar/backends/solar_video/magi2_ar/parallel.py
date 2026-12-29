@@ -139,9 +139,52 @@ def expert_tiles(ends, limit=65536):
     return groups
 
 
-def _tile(x, up, down, offsets, activation):
+def _activate(part, activation):
+    return activation(part).to(part.dtype)
+
+
+def _activation(hidden, activation, limit):
+    if len(hidden) > limit:
+        # A hot expert alone can exceed the target row count. Tile only its
+        # pointwise activation. Both GEMMs still have exactly one reduction
+        # per expert, including their original weight gradients.
+        parts = []
+        for chunk in hidden.split(limit):
+            if torch.is_grad_enabled():
+                part = checkpoint(
+                    _activate, chunk, activation, use_reentrant=False, preserve_rng_state=False
+                )
+            else:
+                part = _activate(chunk, activation)
+            parts.append(part)
+        hidden = torch.cat(parts)
+        del parts, part, chunk
+    else:
+        hidden = _activate(hidden, activation)
+    return hidden
+
+
+def _mlp(self, x, ctx):
+    from inference.model.magi2 import swiglu7
+
+    x = self.pre_norm(x, ctx.sizes)
+    projected = self.gate_up_proj(x, ctx.sizes)
+    return self.down_proj(_activation(projected, swiglu7, 4096), ctx.sizes)
+
+
+def _moe(self, x, ctx):
+    from inference.model.magi2 import swiglu7
+
+    x = self.pre_norm(x, ctx.sizes)
+    routed = self.merge_linear(self.moe_mlp(self.split_linear(x)))
+    shared = self.shared_down_proj(_activation(self.shared_gate_up_proj(x), swiglu7, 16384))
+    specific = _activation(self.modality_gate_up_proj(x, ctx.sizes), swiglu7, 16384)
+    return routed + (shared + self.modality_down_proj(specific, ctx.sizes))
+
+
+def _tile(x, up, down, offsets, activation, limit=65536):
     hidden = torch._grouped_mm(x, up.transpose(1, 2), offs=offsets)
-    hidden = activation(hidden).to(x.dtype)
+    hidden = _activation(hidden, activation, limit)
     return torch._grouped_mm(hidden, down.transpose(1, 2), offs=offsets)
 
 
@@ -195,7 +238,7 @@ def expert_forward(x, probs, ids, up, down, activation, tile_rows=65536, combine
     for w1, w2 in zip(up.split(sizes), down.split(sizes), strict=True):
         last = first + len(w1)
         stop = boundaries[last - 1]
-        args = (padded[start:stop], w1, w2, ends[first:last] - start, activation)
+        args = (padded[start:stop], w1, w2, ends[first:last] - start, activation, tile_rows)
         if torch.is_grad_enabled():
             piece = checkpoint(_tile, *args, use_reentrant=False, preserve_rng_state=False)
         else:
@@ -203,6 +246,7 @@ def expert_forward(x, probs, ids, up, down, activation, tile_rows=65536, combine
         pieces.append(piece)
         first, start = last, stop
     rows = torch.cat(pieces)
+    del pieces, piece, padded, args
     if combine_rows:
         return _CombineRoutes.apply(rows, probs, inverse, combine_rows)
     real = rows.index_select(0, inverse).view(len(x), -1, x.size(-1))
@@ -243,6 +287,10 @@ def adapt_model(model, native, group, *, stream=False):
             module.forward = MethodType(_linear, module)
         elif isinstance(module, native.Attention):
             module.forward = MethodType(_attention, module)
+        elif stream and isinstance(module, native.MLP):
+            module.forward = MethodType(_mlp, module)
+        elif stream and isinstance(module, native.MoELayer):
+            module.forward = MethodType(_moe, module)
         elif isinstance(module, native.MultiHeadMoE):
             module.combine_rows = 8192 if stream else 0
             module.seq_group = group

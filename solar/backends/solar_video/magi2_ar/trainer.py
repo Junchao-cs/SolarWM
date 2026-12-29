@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import time
+import traceback
 from datetime import timedelta
 from pathlib import Path
 
@@ -353,5 +354,16 @@ def run_training(config):
                 _checkpoint(
                     Path(config["runtime"]["output_dir"]), model, optimizer, step, signature
                 )
+    except Exception:
+        # Report the originating rank before teardown can block on peer work.
+        traceback.print_exc()
+        print(
+            "failed rank",
+            dist.get_rank(),
+            "peak bytes",
+            torch.cuda.max_memory_allocated(),
+            flush=True,
+        )
+        raise
     finally:
         dist.destroy_process_group()
