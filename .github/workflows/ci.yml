@@ -117,7 +117,6 @@ jobs:
               "skills/solarrenderer-caption/scripts/check.py",
               "skills/solarrenderer-caption/scripts/first_frame.py",
               "configs/README.md",
-              "docs/solar_video/README.md",
               "docs/solar_wm/environments.md",
               "docs/solar_renderer/README.md",
               "docs/solar_renderer/inference.md",
@@ -144,6 +143,9 @@ jobs:
           }
           required_sdist.update(
               path.as_posix() for path in Path("configs/solar_video_audio").rglob("*.yaml")
+          )
+          required_sdist.update(
+              path.as_posix() for path in Path("docs/solar_video").rglob("*.md")
           )
           required_sdist.update(realtime_files)
           required_sdist.update(source_modules)
