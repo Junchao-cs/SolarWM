@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import MethodType
 from unittest.mock import patch
@@ -62,6 +63,23 @@ class _Block(nn.Module):
             param = getattr(owner, field)
             setattr(owner, field, nn.Parameter(param.float(), requires_grad=param.requires_grad))
         self.block = block
+
+    @contextmanager
+    def _retain_replayed_experts(self):
+        routed = self.block.mlp.moe_mlp
+        routed.set_reshard_after_forward(False, recurse=False)
+        try:
+            yield
+        finally:
+            routed.set_reshard_after_forward(True, recurse=False)
+
+    def checkpoint_contexts(self):
+        # The normal forward reshards. Replay loads the frozen matrices once
+        # and the nested FSDP post-backward hook releases them after the VJP.
+        routed = getattr(self.block.mlp, "moe_mlp", None)
+        if hasattr(routed, "set_reshard_after_forward"):
+            return nullcontext(), self._retain_replayed_experts()
+        return nullcontext(), nullcontext()
 
     def forward(self, x, rope, context):
         weights = {n: p.bfloat16() for n, p in self.block.named_parameters() if n in self.low}
@@ -184,6 +202,11 @@ class Backbone(nn.Module):
             if stream:
                 layer.forward = MethodType(streamed_block, layer)
             self.layers.append(materialize(layer, f"block.layers.{i}", True))
+            if native_experts and isinstance(layer.mlp, native.MoELayer):
+                # Replayed child calls can change FSDP's implicit backward order.
+                # Prefetch the preceding block, never an already finished expert.
+                previous = self.layers[i - 1] if i else self.pre
+                layer.mlp.moe_mlp.set_modules_to_backward_prefetch([previous])
             if not dist.get_rank():
                 print("loaded layer", i + 1, "of", len(core.block.layers), flush=True)
         ignored = {p for name, p in self.named_parameters() if native_experts and is_router(name)}
@@ -227,7 +250,13 @@ class Backbone(nn.Module):
                 )
                 with offload:
                     x = checkpoint(
-                        layer, x, rope, ctx, use_reentrant=False, preserve_rng_state=False
+                        layer,
+                        x,
+                        rope,
+                        ctx,
+                        use_reentrant=False,
+                        preserve_rng_state=False,
+                        context_fn=layer.checkpoint_contexts,
                     )
             else:
                 x = layer(x, rope, ctx)
