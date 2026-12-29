@@ -27,6 +27,15 @@ data:
   height: 768
   index_root: data/solar_video
   input_mode: preencoded
+  text_encoding: online
+  t2va_prob: 0.7
+  shot_mode: single
+  window_sampling: rotate
+  chunking:
+    mode: fixed
+    duration_sec: 5.0
+    min_duration_sec: 10.0
+    max_duration_sec: 15.0
   latent_channels: 24
   latent_height: 48
   latent_width: 84
@@ -42,7 +51,7 @@ data:
   silence_latents_path: data/solar_video/silence.safetensors
   test_index: index.test.jsonl.gz
   train_index: index.train.jsonl.gz
-  train_target_latents: 45
+  train_target_latents: 47
   transport:
     kind: local
     max_cached_shards: 64
@@ -51,7 +60,9 @@ data:
   width: 1344
 distributed:
   context_parallel_size: 1
-  sequence_parallel_size: 4
+  sequence_parallel_size:
+    single: 4
+    multi: 8
   sp_peers_share_rng: true
   sp_peers_share_sample: true
   world_size: 256
@@ -74,7 +85,6 @@ model:
   latent_channels: 24
   latent_height: 48
   latent_width: 84
-  load_conditioners: false
   max_prior_clean_chunks: 8
   num_frames_per_block: 5
   rows_per_latent: 1008
@@ -102,9 +112,10 @@ train:
     preserve_checkpoint_dtype: true
     reduce_dtype: float32
     sharding_strategy: HYBRID_SHARD
-  global_batch_size: 64
+  global_batch_size: auto
   gradient_accumulation_steps: 1
   inverse_cfg:
+    schedule: constant
     audio_scale: 3.5
     drop_text_prob: 0.0
     enabled: true

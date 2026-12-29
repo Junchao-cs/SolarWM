@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import random
 from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from solar.backends.solar_video.config import validate_window_sampling
 from solar.backends.solar_video.modeling.geometry import audio_latents_for_video
 from solar.errors import DataContractError
 
@@ -32,6 +34,7 @@ from .sampling import (
     CanonicalSampler,
     ReaderIdentity,
 )
+from .windows import WindowRequest
 
 
 class PreencodedStream:
@@ -47,28 +50,63 @@ class PreencodedStream:
         allow_condition_only: bool = False,
         default_min_encoded_latents: int = 2,
         object_client: ObjectStoreClient | None = None,
+        text_encoder: Any = None,
+        window_requests: tuple[WindowRequest, ...] = (),
     ) -> None:
+        self.data_cfg = data_cfg
+        self.online = data_cfg.get("text_encoding", "preencoded") == "online"
+        self.text_encoder = text_encoder
+        if self.online and text_encoder is None:
+            raise DataContractError("Online training requires a text encoder")
         transport_cfg = data_cfg["transport"]
         self.prefetcher: ShardPrefetcher | None = build_prefetcher_from_transport(
             transport_cfg, object_client=object_client
         )
-        contract_raw = data_cfg.get("encoder_contract_path")
-        if (
-            contract_raw is not None
-            and self.prefetcher is not None
-            and not Path(str(contract_raw)).is_file()
-        ):
-            contract_raw = self.prefetcher.ensure_metadata_file(str(contract_raw))
-        verify_encoder_contract_file(contract_raw, data_cfg=data_cfg)
+        self._windows = window_requests if split == "train" else ()
+        # One sampler and one cache keep source choice global across all resolutions.
+        # Validation uses the original test index and reference canvas.
+        self._resolutions = tuple(data_cfg.get("resolutions", ())) if split == "train" else ()
+        self.rows: list[IndexRow] = []
+        self._grids: list[tuple[int, int]] = []
+        for resolution, entry in enumerate(self._resolutions or (data_cfg,)):
+            if self._resolutions:
+                h, w = int(entry["height"]), int(entry["width"])
+                grid = (h // 16, w // 16)
+                geometry = dict(
+                    data_cfg, height=h, width=w, latent_height=grid[0], latent_width=grid[1]
+                )
+                prefix = entry.get("shard_prefix", "")
+            else:
+                grid = (
+                    int(data_cfg.get("latent_height", 48)),
+                    int(data_cfg.get("latent_width", 84)),
+                )
+                geometry, prefix = data_cfg, ""
+            self._grids.append(grid)
+            contract_raw = entry.get("encoder_contract_path")
+            if (
+                contract_raw is not None
+                and self.prefetcher is not None
+                and not Path(str(contract_raw)).is_file()
+            ):
+                contract_raw = self.prefetcher.ensure_metadata_file(str(contract_raw))
+            verify_encoder_contract_file(contract_raw, data_cfg=geometry)
 
-        index_key = "train_index" if split == "train" else "test_index"
-        try:
-            index_path = resolve_index_path(data_cfg["index_root"], data_cfg[index_key])
-        except DataContractError:
-            if self.prefetcher is None:
-                raise
-            index_path = self.prefetcher.ensure_metadata_file(str(data_cfg[index_key]))
-        self.rows: list[IndexRow] = read_index(index_path)
+            index_name = entry["train_index" if split == "train" else "test_index"]
+            try:
+                index_path = resolve_index_path(data_cfg["index_root"], index_name)
+            except DataContractError:
+                if self.prefetcher is None:
+                    raise
+                index_path = self.prefetcher.ensure_metadata_file(str(index_name))
+            rows = read_index(index_path)
+            if self._resolutions:
+                self.rows.extend(
+                    replace(row, resolution=resolution, shard=str(Path(prefix) / row.shard))
+                    for row in rows
+                )
+            else:
+                self.rows = rows
 
         shuffle_mode = str(data_cfg.get("shuffle_mode", "global")).strip().lower()
         if shuffle_mode not in SUPPORTED_SHUFFLE_MODES:
@@ -107,6 +145,9 @@ class PreencodedStream:
             ),
             shuffle_mode=shuffle_mode,
             active_shard_window=active_shard_window,
+            unique_sources=self.online and split == "train",
+            rotate_sources=bool(self._windows),
+            resolution_weights=tuple(int(r.get("weight", 1)) for r in self._resolutions),
         )
         self._prefetch_window = (
             int(transport_cfg.get("prefetch_shards", DEFAULT_PREFETCH_SHARDS))
@@ -155,16 +196,55 @@ class PreencodedStream:
         u = int.from_bytes(digest[:8], "little") / float(1 << 64)
         return "t2va" if u < self.t2va_prob else "i2va"
 
-    def read_row(self, row: IndexRow, *, cond_mode: str = "i2va") -> PreencodedSample:
+    def read_row(
+        self, row: IndexRow, *, cond_mode: str = "i2va", visit: int | None = None
+    ) -> PreencodedSample:
+        if not 0 <= row.resolution < len(self._grids):
+            raise DataContractError(f"Invalid resolution index {row.resolution}")
+        height, width = self._grids[row.resolution]
         tensors, meta = self.archive.get_member(row.shard, row.key)
+        segments = None
+        if self.online:
+            from .segments import prepare_online_sample
+
+            target = tensors.get("target_latents")
+            if target is not None and target.ndim not in (4, 5):
+                raise DataContractError(
+                    f"sample {row.sample_id!r} has invalid target_latents shape"
+                )
+            num_latents = (
+                int(target.shape[-3])
+                if target is not None
+                else (row.encoded_latents or meta.get("encoded_latents") or self.encoded_latents)
+            )
+            window = None
+            if self._windows and visit is not None:
+                window = replace(
+                    self._windows[row.resolution],
+                    source=row.source_group or row.sample_id,
+                    epoch=visit,
+                )
+            try:
+                tensors, segments = prepare_online_sample(
+                    tensors,
+                    meta or {},
+                    encoder=self.text_encoder,
+                    data_cfg=self.data_cfg,
+                    cond_mode=cond_mode,
+                    num_latents=num_latents,
+                    window=window,
+                )
+            except (DataContractError, ValueError) as exc:
+                raise DataContractError(f"sample {row.sample_id!r}: {exc}") from exc
         return parse_sample_tensors(
             row.sample_id,
             tensors,
             meta,
             latent_channels=self.latent_channels,
             encoded_latents=self.encoded_latents,
-            latent_height=self.latent_height,
-            latent_width=self.latent_width,
+            latent_height=height,
+            latent_width=width,
+            segments=segments,
             audio_steps=self.default_audio_steps,
             allow_condition_only=self.allow_condition_only,
             allow_variable_length=self.allow_variable_length,
@@ -206,10 +286,10 @@ class PreencodedStream:
             self.prefetcher.prefetch(self.sampler.peek_upcoming_shards(target))
 
     def next_with_locator(self) -> tuple[dict[str, Any], PreencodedSample]:
-        ep = self.sampler.epoch
         row = self.sampler.next_row()
-        cond_mode = self._choose_cond_mode(row.sample_id, epoch=ep)
-        sample = self.read_row(row, cond_mode=cond_mode)
+        cond_mode = self._choose_cond_mode(row.sample_id)
+        visit = self.sampler.visit_index(row, self.sampler.epoch) if self._windows else None
+        sample = self.read_row(row, cond_mode=cond_mode, visit=visit)
         self._release_completed_shards()
         self._schedule_lookahead()
         locator = {
@@ -219,8 +299,13 @@ class PreencodedStream:
             "key": row.key,
             "has_audio": row.has_audio,
             "domain": row.domain,
+            "encoded_latents": row.encoded_latents,
             "cond_mode": sample.cond_mode,
         }
+        if self._resolutions:
+            locator["resolution"] = row.resolution
+        if visit is not None:
+            locator.update(visit=visit, source_group=row.source_group)
         return locator, sample
 
     def read_from_locator(self, locator: Mapping[str, Any]) -> PreencodedSample:
@@ -230,34 +315,55 @@ class PreencodedStream:
             key=str(locator["key"]),
             has_audio=bool(locator.get("has_audio", True)),
             domain=str(locator.get("domain", "default")),
+            encoded_latents=locator.get("encoded_latents"),
+            resolution=int(locator.get("resolution", 0)),
+            source_group=locator.get("source_group"),
         )
         cond_mode = (
             str(locator["cond_mode"])
             if locator.get("cond_mode") is not None
             else self._choose_cond_mode(row.sample_id)
         )
-        return self.read_row(row, cond_mode=cond_mode)
+        return self.read_row(row, cond_mode=cond_mode, visit=locator.get("visit"))
 
     def next(self) -> PreencodedSample:
-        ep = self.sampler.epoch
-        row = self.sampler.next_row()
-        cond_mode = self._choose_cond_mode(row.sample_id, epoch=ep)
-        sample = self.read_row(row, cond_mode=cond_mode)
-        self._release_completed_shards()
-        self._schedule_lookahead()
-        return sample
+        return self.next_with_locator()[1]
 
-    def fixed_samples(self, count: int, *, seed: int = 42) -> list[PreencodedSample]:
+    def fixed_samples(
+        self, count: int, *, seed: int = 42, cond_mode: str = "i2va"
+    ) -> list[PreencodedSample]:
         rng = random.Random(seed)
         indices = list(range(len(self.rows)))
         rng.shuffle(indices)
         chosen = [self.rows[indices[i % len(indices)]] for i in range(count)]
-        return [self.read_row(r) for r in chosen]
+        return [self.read_row(r, cond_mode=cond_mode) for r in chosen]
 
     def state_dict(self) -> dict[str, Any]:
-        return self.sampler.state_dict()
+        state = self.sampler.state_dict()
+        if self.online:
+            state["online"] = {
+                "shot_mode": self.data_cfg.get("shot_mode", "single"),
+                "chunking": dict(self.data_cfg.get("chunking", {})),
+            }
+            if self._resolutions:
+                state["online"]["resolutions"] = [dict(r) for r in self._resolutions]
+            if self._windows:
+                first = self._windows[0]
+                state["online"]["rotation"] = {
+                    "seed": self._seed,
+                    "stage": first.stage,
+                    "forcing_mode": first.forcing_mode,
+                    "patch_size": list(first.patch_size),
+                    "budgets": [request.budget for request in self._windows],
+                    "t2va_prob": self.t2va_prob,
+                }
+        return state
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if state.get("online") != self.state_dict().get("online"):
+            raise DataContractError(
+                "Encoding, segmentation, resolution or window settings changed on resume"
+            )
         self.sampler.load_state_dict(state)
         self.archive.clear()
         self._schedule_lookahead()
@@ -287,6 +393,7 @@ class MultiDomainPreencodedStream:
         *,
         dp_rank: int = 0,
         dp_world_size: int = 1,
+        text_encoder: Any = None,
     ) -> None:
         long_cfg = data_cfg.get("long", {}) or {}
         allow_cond_only = bool(long_cfg.get("allow_condition_only", True))
@@ -304,6 +411,7 @@ class MultiDomainPreencodedStream:
                     dp_rank=dp_rank,
                     dp_world_size=dp_world_size,
                     allow_condition_only=allow_cond_only,
+                    text_encoder=text_encoder,
                 )
             ]
         else:
@@ -329,6 +437,7 @@ class MultiDomainPreencodedStream:
                         dp_rank=dp_rank,
                         dp_world_size=dp_world_size,
                         allow_condition_only=allow_cond_only,
+                        text_encoder=text_encoder,
                     )
                 )
             total_w = sum(weights)
@@ -399,6 +508,7 @@ def build_training_stream(
     *,
     dp_rank: int = 0,
     dp_world_size: int = 1,
+    text_encoder: Any = None,
     packing_cfg: Mapping[str, Any] | None = None,
     sp_size: int = 1,
     patch_size: tuple[int, int, int] = (1, 2, 2),
@@ -406,10 +516,35 @@ def build_training_stream(
     forcing_mode: str = "upgraded_df",
 ) -> PreencodedStream | MultiDomainPreencodedStream | PackedPreencodedStream:
     default_min_lat = 7 if stage in {"stage1", "stage1p5"} else 2
+    packing = isinstance(packing_cfg, Mapping) and bool(packing_cfg.get("enabled"))
+    validate_window_sampling(data_cfg, packing=packing)
+    resolutions = data_cfg.get("resolutions", ())
+    budgets: tuple[int, ...] = ()
+    requests: tuple[WindowRequest, ...] = ()
+    if packing and packing_cfg is not None:
+        default_budget = int(packing_cfg["max_tokens_per_rank"])
+        budgets = tuple(
+            int(entry.get("max_tokens_per_rank", default_budget)) * sp_size for entry in resolutions
+        )
+        if data_cfg.get("window_sampling", "rotate" if resolutions else "prefix") == "rotate":
+            requests = tuple(
+                WindowRequest(
+                    seed=int(data_cfg.get("seed", 42)),
+                    source="",
+                    epoch=0,
+                    budget=budget,
+                    stage=stage,
+                    forcing_mode=forcing_mode,
+                    patch_size=patch_size,
+                )
+                for budget in (budgets or (default_budget * sp_size,))
+            )
     long_cfg = data_cfg.get("long")
     base: PreencodedStream | MultiDomainPreencodedStream
     if isinstance(long_cfg, Mapping) and bool(long_cfg.get("enabled", False)):
-        base = MultiDomainPreencodedStream(data_cfg, dp_rank=dp_rank, dp_world_size=dp_world_size)
+        base = MultiDomainPreencodedStream(
+            data_cfg, dp_rank=dp_rank, dp_world_size=dp_world_size, text_encoder=text_encoder
+        )
     else:
         base = PreencodedStream(
             data_cfg,
@@ -417,13 +552,15 @@ def build_training_stream(
             dp_rank=dp_rank,
             dp_world_size=dp_world_size,
             default_min_encoded_latents=default_min_lat,
+            window_requests=requests,
+            text_encoder=text_encoder,
         )
 
-    if isinstance(packing_cfg, Mapping) and bool(packing_cfg.get("enabled", False)):
-        max_per_rank = int(packing_cfg["max_tokens_per_rank"])
+    if packing and packing_cfg is not None:
         return PackedPreencodedStream(
             base,
-            token_budget=max_per_rank * int(sp_size),
+            token_budget=default_budget * int(sp_size),
+            resolution_budgets=budgets,
             latent_height=int(data_cfg.get("latent_height", 48)),
             latent_width=int(data_cfg.get("latent_width", 84)),
             stage=stage,

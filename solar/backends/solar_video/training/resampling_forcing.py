@@ -20,6 +20,7 @@ import numpy as np
 from solar.backends.solar_video.modeling.flow import shift_sigma
 from solar.backends.solar_video.modeling.geometry import audio_edge
 from solar.backends.solar_video.modeling.layout import (
+    SegmentSpec,
     build_bidirectional_layout,
     patchify_video,
     unpatchify_video,
@@ -207,12 +208,24 @@ class SampleResamplingDraw:
         return self.prob_accepted and self.num_history_chunks >= 1
 
 
+def _edge(segments: SegmentSpec | None, count: int) -> tuple[int, int]:
+    """Return media lengths after `count` chunks, including the old fixed grid."""
+    if segments is None:
+        return 5 * count, audio_edge(count)
+    if not 0 <= count <= len(segments.video_ends):
+        raise ValueError("resampling history must fit within the segment boundaries")
+    if count == 0:
+        return 0, 0
+    return segments.video_ends[count - 1], segments.audio_ends[count - 1]
+
+
 def draw_resampling_noise(
     core: Any,
     *,
     cfg: ResamplingForcingConfig,
     num_history_chunks: int,
     video_channels: int,
+    segments: SegmentSpec | None = None,
     generator: Any = None,
 ) -> SampleResamplingDraw:
     """Draw deterministic per-sample resampling random variables prior to ``no_grad`` rollout."""
@@ -243,8 +256,7 @@ def draw_resampling_noise(
         device=core.device,
         generator=generator,
     )
-    hist_v_frames = 5 * hist_chunks
-    hist_a_steps = audio_edge(hist_chunks)
+    hist_v_frames, hist_a_steps = _edge(segments, hist_chunks)
     v_eps = core._noise(
         (1, int(video_channels), hist_v_frames, core.latent_height, core.latent_width), generator
     )
@@ -281,6 +293,7 @@ class SubDocumentSpec:
         ...,
     ]
     routed_history: tuple[tuple[int, SegmentRouting], ...] = ()
+    text_segment_lengths: tuple[int, ...] = ()
 
     def plan_with_cache(self, cache: ChunkKVCache) -> SegmentPlan:
         return SegmentPlan(
@@ -305,6 +318,7 @@ class SubDocumentSpec:
             noisy_audio_steps=self.noisy_audio_steps,
             segments=self.segments,
             routed_history=self.routed_history,
+            text_segment_lengths=self.text_segment_lengths,
         )
 
 
@@ -322,176 +336,129 @@ class ResamplingDocBank:
         routing_top_k: int | None,
         patch_size: tuple[int, int, int],
         device: Any,
+        segments: SegmentSpec | None = None,
     ) -> None:
         self.device = device
         max_chunks = max(1, int(num_history_chunks))
+        if segments is not None:
+            segments = segments.prefix(max_chunks)
+            if segments.text_lengths:
+                tags_tuple = tags_tuple[: sum(segments.text_lengths)]
+        frames, steps = _edge(segments, max_chunks)
         base = build_bidirectional_layout(
             np.asarray(tags_tuple, dtype=np.int64),
-            5 * max_chunks,
+            frames,
             height,
             width,
-            audio_edge(max_chunks),
+            steps,
             patch_size=patch_size,
+            segments=segments,
         )
         rp = base.rows_per_video_frame
-        cond_origin = np.concatenate((base.text_indices, base.condition_video_indices))
-        n_text = len(base.text_indices)
-        n_cond_v = base.num_condition_video_rows
-        cond_len = len(cond_origin)
-        native_audio = base.audio_indices.reshape(2, audio_edge(max_chunks))
+        native_audio = base.audio_indices.reshape(2, steps)
+        text_lengths = base.text_segment_lengths
+        n_first = text_lengths[0] if text_lengths else len(base.text_indices)
+        n_anchor = base.num_condition_video_rows
+        cond_origin = np.concatenate(
+            (
+                base.text_indices[:n_first],
+                base.condition_video_indices,
+                base.text_indices[n_first:],
+            )
+        )
+        anchor_indices = np.arange(n_first, n_first + n_anchor, dtype=np.int64)
 
         def _chunk_origin(k: int) -> tuple[np.ndarray, np.ndarray]:
-            v_o = base.noisy_video_indices[5 * k * rp : 5 * (k + 1) * rp]
-            a_o = native_audio[:, audio_edge(k) : audio_edge(k + 1)].reshape(-1)
-            return v_o, a_o
+            v0, a0 = _edge(segments, k)
+            v1, a1 = _edge(segments, k + 1)
+            return base.noisy_video_indices[v0 * rp : v1 * rp], native_audio[:, a0:a1].reshape(-1)
 
-        c0_v, c0_a = _chunk_origin(0)
-        c0_origin = np.concatenate((cond_origin, c0_v, c0_a))
-        c0_total = cond_len + len(c0_v) + len(c0_a)
-        self._chunk0_segments = (
-            (0, cond_len, ((0, cond_len),), (), None),
-            (cond_len, c0_total, ((0, c0_total),), (), None),
-        )
-        self.chunk0_doc = SubDocumentSpec(
-            positions=base.position_ids[c0_origin],
-            tags=base.token_tags[c0_origin],
-            video_indices=np.concatenate(
+        def _document(k: int, *, commit_previous: bool) -> SubDocumentSpec:
+            # Only expose prompts through k. Place the anchor with the first prompt so
+            # each prompt can read its own prefix without seeing future captions.
+            visible_lengths = text_lengths[: k + 1] or (n_first,)
+            cond_len = 0
+            plan = []
+            for i, length in enumerate(visible_lengths):
+                stop = cond_len + length + (n_anchor if i == 0 else 0)
+                plan.append((cond_len, stop, ((0, stop),), (), None))
+                cond_len = stop
+            text_indices = np.concatenate(
                 (
-                    np.arange(n_text, cond_len, dtype=np.int64),
-                    np.arange(cond_len, cond_len + len(c0_v), dtype=np.int64),
+                    np.arange(n_first, dtype=np.int64),
+                    np.arange(n_first + n_anchor, cond_len, dtype=np.int64),
                 )
-            ),
-            audio_indices=np.arange(cond_len + len(c0_v), c0_total, dtype=np.int64),
-            text_indices=np.arange(0, n_text, dtype=np.int64),
-            condition_video_rows=n_cond_v,
-            clean_video_rows=0,
-            clean_audio_rows=0,
-            noisy_audio_steps=audio_edge(1) - audio_edge(0),
-            segments=self._chunk0_segments,
-            routed_history=(),
-        ).to(device)
+            )
+            origins = [cond_origin[:cond_len]]
+            video_indices = [anchor_indices]
+            audio_indices = []
+            cached_count = k - int(commit_previous)
+            noisy_start = cond_len
+            clean_v = clean_a = 0
+            if commit_previous:
+                prev_v, prev_a = _chunk_origin(k - 1)
+                clean_v, clean_a = len(prev_v), len(prev_a)
+                noisy_start += clean_v + clean_a
+                origins.extend((prev_v, prev_a))
+                video_indices.append(np.arange(cond_len, cond_len + clean_v, dtype=np.int64))
+                audio_indices.append(np.arange(cond_len + clean_v, noisy_start, dtype=np.int64))
+                # The committed chunk must never absorb the next chunk's prompt.
+                clean_spans = (
+                    ((0, cond_len - visible_lengths[-1]), (cond_len, noisy_start))
+                    if text_lengths
+                    else ((0, noisy_start),)
+                )
+                plan.append((cond_len, noisy_start, clean_spans, tuple(range(cached_count)), k - 1))
 
-        self.fused_docs: dict[int, SubDocumentSpec] = {}
-        self.refine_docs: dict[int, SubDocumentSpec] = {}
-
-        for k in range(1, max_chunks):
-            prev_v, prev_a = _chunk_origin(k - 1)
             cur_v, cur_a = _chunk_origin(k)
-            prev_len = len(prev_v) + len(prev_a)
-            cur_len = len(cur_v) + len(cur_a)
-            a_steps = audio_edge(k + 1) - audio_edge(k)
+            origins.extend((cur_v, cur_a))
+            audio_start = noisy_start + len(cur_v)
+            end = audio_start + len(cur_a)
+            video_indices.append(np.arange(noisy_start, audio_start, dtype=np.int64))
+            audio_indices.append(np.arange(audio_start, end, dtype=np.int64))
 
-            # Fused doc: [CONDITION | CLEAN_{k-1} | NOISY_k]
-            f_origin = np.concatenate((cond_origin, prev_v, prev_a, cur_v, cur_a))
-            f_prev_start = cond_len
-            f_cur_start = cond_len + prev_len
-            f_total = f_cur_start + cur_len
-
-            prior_clean_cached = tuple(range(0, k - 1))
-            noisy_first = max(0, k - max_prior_clean_chunks)
+            routed = ()
             if routing_top_k is not None and k > routing_top_k:
+                routing = SegmentRouting(
+                    top_k=routing_top_k,
+                    candidate_spans=((cond_len, noisy_start),) if commit_previous else (),
+                    candidate_cached=tuple(range(cached_count)),
+                )
+                routed = ((len(plan), routing),)
                 noisy_cached: tuple[int, ...] = ()
-                routed = (
-                    (
-                        2,
-                        SegmentRouting(
-                            top_k=routing_top_k,
-                            candidate_spans=((f_prev_start, f_cur_start),),
-                            candidate_cached=tuple(range(0, k - 1)),
-                        ),
-                    ),
-                )
-                noisy_spans = ((0, cond_len), (f_cur_start, f_total))
+                include_prev = False
             else:
-                noisy_cached = tuple(c for c in range(noisy_first, k - 1))
-                routed = ()
-                include_prev = (k - (k - 1)) <= max_prior_clean_chunks
-                noisy_spans = (
-                    ((0, f_total),) if include_prev else ((0, cond_len), (f_cur_start, f_total))
-                )
-
-            f_segments = (
-                (0, cond_len, ((0, cond_len),), (), None),
-                (
-                    f_prev_start,
-                    f_cur_start,
-                    ((0, f_cur_start),),
-                    prior_clean_cached,
-                    k - 1,
-                ),
-                (f_cur_start, f_total, noisy_spans, noisy_cached, None),
+                first = 0 if routing_top_k is not None else max(0, k - max_prior_clean_chunks)
+                noisy_cached = tuple(range(first, cached_count))
+                include_prev = first < k
+            noisy_spans = (
+                ((0, cond_len), (noisy_start, end))
+                if commit_previous and not include_prev
+                else ((0, end),)
             )
-            f_video_idx = np.concatenate(
-                (
-                    np.arange(n_text, cond_len, dtype=np.int64),
-                    np.arange(f_prev_start, f_prev_start + len(prev_v), dtype=np.int64),
-                    np.arange(f_cur_start, f_cur_start + len(cur_v), dtype=np.int64),
-                )
-            )
-            f_audio_idx = np.concatenate(
-                (
-                    np.arange(f_prev_start + len(prev_v), f_cur_start, dtype=np.int64),
-                    np.arange(f_cur_start + len(cur_v), f_total, dtype=np.int64),
-                )
-            )
-            self.fused_docs[k] = SubDocumentSpec(
-                positions=base.position_ids[f_origin],
-                tags=base.token_tags[f_origin],
-                video_indices=f_video_idx,
-                audio_indices=f_audio_idx,
-                text_indices=np.arange(0, n_text, dtype=np.int64),
-                condition_video_rows=n_cond_v,
-                clean_video_rows=len(prev_v),
-                clean_audio_rows=len(prev_a),
-                noisy_audio_steps=a_steps,
-                segments=f_segments,
+            plan.append((noisy_start, end, noisy_spans, noisy_cached, None))
+            origin = np.concatenate(origins)
+            return SubDocumentSpec(
+                positions=base.position_ids[origin],
+                tags=base.token_tags[origin],
+                video_indices=np.concatenate(video_indices),
+                audio_indices=np.concatenate(audio_indices),
+                text_indices=text_indices,
+                condition_video_rows=n_anchor,
+                clean_video_rows=clean_v,
+                clean_audio_rows=clean_a,
+                noisy_audio_steps=len(cur_a) // 2,
+                segments=tuple(plan),
                 routed_history=routed,
+                text_segment_lengths=visible_lengths,
             ).to(device)
 
-            # Refine doc (num_steps > 1, step >= 1): [CONDITION | NOISY_k], reading 0..k-1 cached
-            r_origin = np.concatenate((cond_origin, cur_v, cur_a))
-            r_total = cond_len + cur_len
-            if routing_top_k is not None and k > routing_top_k:
-                r_cached: tuple[int, ...] = ()
-                r_routed = (
-                    (
-                        1,
-                        SegmentRouting(
-                            top_k=routing_top_k,
-                            candidate_spans=(),
-                            candidate_cached=tuple(range(0, k)),
-                        ),
-                    ),
-                )
-            else:
-                r_cached = tuple(range(noisy_first, k))
-                r_routed = ()
-            r_segments = (
-                (0, cond_len, ((0, cond_len),), (), None),
-                (cond_len, r_total, ((0, r_total),), r_cached, None),
-            )
-            self.refine_docs[k] = SubDocumentSpec(
-                positions=base.position_ids[r_origin],
-                tags=base.token_tags[r_origin],
-                video_indices=np.concatenate(
-                    (
-                        np.arange(n_text, cond_len, dtype=np.int64),
-                        np.arange(cond_len, cond_len + len(cur_v), dtype=np.int64),
-                    )
-                ),
-                audio_indices=np.arange(cond_len + len(cur_v), r_total, dtype=np.int64),
-                text_indices=np.arange(0, n_text, dtype=np.int64),
-                condition_video_rows=n_cond_v,
-                clean_video_rows=0,
-                clean_audio_rows=0,
-                noisy_audio_steps=a_steps,
-                segments=r_segments,
-                routed_history=r_routed,
-            ).to(device)
+        self.chunk0_doc = _document(0, commit_previous=False)
+        self.fused_docs = {k: _document(k, commit_previous=True) for k in range(1, max_chunks)}
+        self.refine_docs = {k: _document(k, commit_previous=False) for k in range(1, max_chunks)}
 
     def chunk0_plan(self, cache: ChunkKVCache) -> SegmentPlan:
-        seq_len = self._chunk0_segments[-1][1]
-        return SegmentPlan(self._chunk0_segments, seq_len, cache=cache)
+        return self.chunk0_doc.plan_with_cache(cache)
 
 
 def _get_or_create_doc_bank(
@@ -502,7 +469,13 @@ def _get_or_create_doc_bank(
     cfg: ResamplingForcingConfig,
     doc_bank_cache: OrderedDict[Any, ResamplingDocBank],
 ) -> ResamplingDocBank:
-    max_chunks = max(10, int(num_history_chunks))
+    segments = inputs.segments
+    if segments is not None:
+        inputs = inputs.prefix(num_history_chunks)
+        segments = inputs.segments
+    max_chunks = (
+        int(num_history_chunks) if segments is not None else max(10, int(num_history_chunks))
+    )
     eff_prior = (
         int(core.effective_training_prior_chunks(max_chunks))
         if hasattr(core, "effective_training_prior_chunks")
@@ -510,7 +483,10 @@ def _get_or_create_doc_bank(
     )
     tags_key = tuple(int(t) for t in inputs.tags.detach().cpu().tolist())
     bank_key = (
+        core.latent_height,
+        core.latent_width,
         tags_key,
+        segments,
         max_chunks,
         eff_prior,
         cfg.active_routing_top_k,
@@ -525,6 +501,7 @@ def _get_or_create_doc_bank(
             routing_top_k=cfg.active_routing_top_k,
             patch_size=core.patch_size,
             device=core.device,
+            segments=segments,
         )
         while len(doc_bank_cache) > 16:
             doc_bank_cache.popitem(last=False)
@@ -581,8 +558,9 @@ def _run_packed_subdocs(
 
         all_v.append(torch.cat(v_parts, dim=1))
         all_a.append(torch.cat(a_parts, dim=1))
-        all_prompts.append(inputs.prompt)
-        text_seg_lens.append(int(inputs.prompt.shape[1]))
+        n_text = int(doc.text_indices.numel())
+        all_prompts.append(inputs.prompt[:, :n_text])
+        text_seg_lens.extend(doc.text_segment_lengths or (n_text,))
 
         doc_len = int(doc.tags.numel())
         times_item = torch.ones(doc_len, device=core.device, dtype=torch.float32)
@@ -711,22 +689,36 @@ def resample_packed_joint_histories(
     out_clean: list[tuple[Any, Any] | None] = [clean for _inp, clean, _draw in sample_items]
     import torch.distributed as dist
 
-    local_max_hist = max(
-        (d.num_history_chunks for _inp, cg, d in sample_items if cg is not None and d.active),
-        default=0,
-    )
-    global_max_hist = local_max_hist
+    # Agree on forward counts before the first FSDP collective, including ranks
+    # whose entire batch targets chunk zero. Cached rollout fuses clips per step.
+    histories = [
+        d.num_history_chunks for _inp, cg, d in sample_items if cg is not None and d.active
+    ]
+    local_rounds = max(histories, default=0) if cfg.kv_cache else sum(histories)
+    global_rounds = local_rounds
     if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-        hist_t = torch.tensor([local_max_hist], device=core.device, dtype=torch.int64)
+        hist_t = torch.tensor([local_rounds], device=core.device, dtype=torch.int64)
         dist.all_reduce(hist_t, op=dist.ReduceOp.MAX)
-        global_max_hist = int(hist_t.item())
+        global_rounds = int(hist_t.item())
 
     v_resampled: list[list[Any]] = [[] for _ in range(n_total)]
     a_resampled: list[list[Any]] = [[] for _ in range(n_total)]
 
-    if global_max_hist >= 1:
-        use_kv = bool(cfg.kv_cache)
-        if use_kv:
+    def _dummy_noisy() -> tuple[Any, Any]:
+        # Idle ranks still run one forward per active rollout step under FSDP.
+        inputs = sample_items[0][0]
+        frames, steps = _edge(inputs.segments, 1)
+        channels = int(inputs.anchor.shape[-1]) // (core.patch_size[1] * core.patch_size[2])
+        video = torch.zeros(
+            (1, channels, frames, core.latent_height, core.latent_width),
+            device=core.device,
+            dtype=torch.float32,
+        )
+        audio = torch.zeros((1, 2, steps, 32), device=core.device, dtype=torch.float32)
+        return video, audio
+
+    if global_rounds >= 1:
+        if cfg.kv_cache:
             doc_banks: list[ResamplingDocBank | None] = [
                 _get_or_create_doc_bank(
                     core,
@@ -744,7 +736,7 @@ def resample_packed_joint_histories(
             cache = ChunkKVCache()
             try:
                 with torch.no_grad():
-                    for k in range(global_max_hist):
+                    for k in range(global_rounds):
                         active = [
                             i
                             for i, (_inp, cg, d) in enumerate(sample_items)
@@ -759,25 +751,7 @@ def resample_packed_joint_histories(
                                     cfg=cfg,
                                     doc_bank_cache=doc_bank_cache,
                                 )
-                                dummy_noisy = (
-                                    torch.zeros(
-                                        (
-                                            1,
-                                            int(sample_items[0][0].anchor.shape[-1])
-                                            // (core.patch_size[1] * core.patch_size[2]),
-                                            5,
-                                            core.latent_height,
-                                            core.latent_width,
-                                        ),
-                                        device=core.device,
-                                        dtype=torch.float32,
-                                    ),
-                                    torch.zeros(
-                                        (1, 2, audio_edge(1) - audio_edge(0), 32),
-                                        device=core.device,
-                                        dtype=torch.float32,
-                                    ),
-                                )
+                                dummy_noisy = _dummy_noisy()
                             assert dummy_noisy is not None
                             for _step in range(cfg.num_steps):
                                 _run_packed_subdocs(
@@ -796,13 +770,13 @@ def resample_packed_joint_histories(
                                     ChunkKVCache(),
                                 )
                             continue
-                        v0, v1 = 5 * k, 5 * (k + 1)
-                        a0, a1 = audio_edge(k), audio_edge(k + 1)
                         cur_vs: dict[int, Any] = {}
                         cur_as: dict[int, Any] = {}
                         for i in active:
-                            _inp, cg, d = sample_items[i]
+                            inp, cg, d = sample_items[i]
                             assert cg is not None
+                            v0, a0 = _edge(inp.segments, k)
+                            v1, a1 = _edge(inp.segments, k + 1)
                             sv0 = float(d.video_sigmas[k, 0].item())
                             sa0 = float(d.audio_sigmas[k, 0].item())
                             cur_vs[i] = (1.0 - sv0) * cg[0][:, :, v0:v1] + sv0 * d.v_eps[
@@ -885,8 +859,8 @@ def resample_packed_joint_histories(
                     if cg is None or not d.active:
                         continue
                     for k in range(d.num_history_chunks):
-                        v0, v1 = 5 * k, 5 * (k + 1)
-                        a0, a1 = audio_edge(k), audio_edge(k + 1)
+                        v0, a0 = _edge(inp.segments, k)
+                        v1, a1 = _edge(inp.segments, k + 1)
                         sv0 = float(d.video_sigmas[k, 0].item())
                         sa0 = float(d.audio_sigmas[k, 0].item())
                         cur_v = (1.0 - sv0) * cg[0][:, :, v0:v1] + sv0 * d.v_eps[:, :, v0:v1]
@@ -923,47 +897,25 @@ def resample_packed_joint_histories(
                             )
                         v_resampled[i].append(cur_v.detach())
                         a_resampled[i].append(cur_a.detach())
-                if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-                    local_calls = sum(
-                        d.num_history_chunks * cfg.num_steps
-                        for _inp, cg, d in sample_items
-                        if cg is not None and d.active
-                    )
-                    calls_t = torch.tensor([local_calls], device=core.device, dtype=torch.int64)
-                    dist.all_reduce(calls_t, op=dist.ReduceOp.MAX)
-                    extra_calls = int(calls_t.item()) - local_calls
-                    if extra_calls > 0:
-                        v_ch = int(sample_items[0][0].anchor.shape[-1]) // (
-                            core.patch_size[1] * core.patch_size[2]
+                if global_rounds > local_rounds:
+                    dummy = _dummy_noisy()
+                    for _ in range((global_rounds - local_rounds) * cfg.num_steps):
+                        core._forward(
+                            sample_items[0][0],
+                            chunks=1,
+                            current_only=True,
+                            clean=None,
+                            noisy=dummy,
+                            times=(0.5, 0.5),
                         )
-                        dv = torch.zeros(
-                            (1, v_ch, 5, core.latent_height, core.latent_width),
-                            device=core.device,
-                            dtype=torch.float32,
-                        )
-                        da = torch.zeros(
-                            (1, 2, audio_edge(1) - audio_edge(0), 32),
-                            device=core.device,
-                            dtype=torch.float32,
-                        )
-                        for _ in range(extra_calls):
-                            core._forward(
-                                sample_items[0][0],
-                                chunks=1,
-                                current_only=True,
-                                clean=None,
-                                noisy=(dv, da),
-                                times=(0.5, 0.5),
-                            )
 
     v_sig_vals: list[float] = []
     a_sig_vals: list[float] = []
     rms_vals: list[float] = []
-    for i, (_inp, cg, d) in enumerate(sample_items):
+    for i, (inp, cg, d) in enumerate(sample_items):
         if cg is None or not d.active:
             continue
-        hist_v = 5 * d.num_history_chunks
-        hist_a = audio_edge(d.num_history_chunks)
+        hist_v, hist_a = _edge(inp.segments, d.num_history_chunks)
         v_parts = list(v_resampled[i])
         a_parts = list(a_resampled[i])
         if hist_v < int(cg[0].shape[2]):
@@ -1020,6 +972,7 @@ def resample_joint_history(
             cfg=cfg,
             num_history_chunks=hist_chunks,
             video_channels=int(clean[0].shape[1]),
+            segments=inputs.segments,
             generator=generator,
         )
     )

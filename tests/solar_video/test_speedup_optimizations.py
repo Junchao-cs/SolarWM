@@ -682,3 +682,26 @@ def test_foreach_fp32_master_adamw_bitwise_and_state_dict_parity(
     for p_r, p_res in zip(ref_params, resumed_params, strict=True):
         assert torch.equal(p_res.data, p_r.data)
         assert torch.equal(opt_resumed.state[p_res]["master"], opt_ref.state[p_r]["master"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Triton")
+def test_triton_swiglu_kernel_forward_backward(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compile the real kernel, including transitive JIT helper dependencies."""
+    pytest.importorskip("triton")
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("requires BF16")
+    monkeypatch.setattr(fused_ops, "_SWIGLU", True)
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    x = torch.randn(
+        61, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True, generator=generator
+    )
+    calls = fused_ops.COUNTERS["swiglu"]
+    y = fused_ops.swiglu(x)
+    assert fused_ops.COUNTERS["swiglu"] == calls + 1
+    hidden, gate = x.chunk(2, dim=-1)
+    reference = hidden * torch.nn.functional.silu(gate)
+    grad = torch.randn(y.shape, device=y.device, dtype=y.dtype, generator=generator)
+    actual_dx = torch.autograd.grad(y, x, grad)[0]
+    reference_dx = torch.autograd.grad(reference, x, grad)[0]
+    torch.testing.assert_close(y, reference, rtol=0.02, atol=0.015625)
+    torch.testing.assert_close(actual_dx, reference_dx, rtol=0.03, atol=0.03125)

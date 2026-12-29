@@ -260,6 +260,7 @@ def repack_tar_shards_cross_source(
                         sample_id=cand.sample_id,
                         shard=rel_shard,
                         key=out_key,
+                        source_group=cand.source_group,
                         has_audio=bool(meta_dict.get("has_audio", False)),
                         domain=str(meta_dict.get("domain", "default")),
                         encoded_latents=(

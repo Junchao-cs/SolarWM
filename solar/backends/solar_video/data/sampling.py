@@ -12,8 +12,10 @@ Supports two shuffle modes:
 
 from __future__ import annotations
 
+import hashlib
 import random
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,6 +30,54 @@ class ReaderIdentity:
     dp_rank: int = 0
     dp_world_size: int = 1
     seed: int = 42
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolutionCycle:
+    resolution: int
+    indices: tuple[int, ...]
+    weight: int
+    remaining_weight: int
+    phase: int
+
+
+def _source_cycle(
+    rows: Sequence[IndexRow], source: str, indices: list[int], weights: tuple[int, ...], seed: int
+) -> tuple[_ResolutionCycle, ...]:
+    """Group alternatives by resolution so extra windows never inflate its weight."""
+    by_resolution: dict[int, list[int]] = {}
+    for i in indices:
+        by_resolution.setdefault(rows[i].resolution, []).append(i)
+    remaining = sum(weights[r] for r in by_resolution)
+    cycle = []
+    for r, candidates in sorted(by_resolution.items()):
+        key = f"{seed}:{r}:{source}".encode()
+        phase = int.from_bytes(hashlib.blake2s(key, digest_size=8).digest(), "little") % remaining
+        if len(candidates) > 1:
+            random.Random(key).shuffle(candidates)
+        cycle.append(_ResolutionCycle(r, tuple(candidates), weights[r], remaining, phase))
+        remaining -= weights[r]
+    return tuple(cycle)
+
+
+def _resolution_visits(
+    cycle: tuple[_ResolutionCycle, ...], epoch: int, resolution: int | None = None
+) -> tuple[tuple[int, ...], int]:
+    """Return a bucket and its visit count before epoch, without replaying the sampler.
+
+    Each bucket takes its proportional share of the visits left by earlier buckets.
+    A carry selects that bucket this epoch. Over one full cycle of the available
+    resolutions each gets exactly its weight, regardless of the initial phases.
+    """
+    remaining = epoch
+    for bucket in cycle:
+        count, phase = divmod(remaining * bucket.weight + bucket.phase, bucket.remaining_weight)
+        if bucket.resolution == resolution or (
+            resolution is None and phase + bucket.weight >= bucket.remaining_weight
+        ):
+            return bucket.indices, count
+        remaining -= count
+    raise ValueError(f"source does not have resolution {resolution}")
 
 
 def _normalize_shuffle_mode(mode: str) -> str:
@@ -49,6 +99,9 @@ class CanonicalSampler:
         identity: ReaderIdentity | None = None,
         shuffle_mode: str = "global",
         active_shard_window: int = DEFAULT_ACTIVE_SHARD_WINDOW,
+        unique_sources: bool = False,
+        rotate_sources: bool = False,
+        resolution_weights: tuple[int, ...] = (),
     ) -> None:
         if not rows:
             raise ValueError("CanonicalSampler requires at least one IndexRow")
@@ -62,6 +115,43 @@ class CanonicalSampler:
         if win < 1:
             raise ValueError(f"active_shard_window must be >= 1, got {active_shard_window!r}")
 
+        self.unique_sources = unique_sources
+        self._source_options: tuple[tuple[int, ...], ...] = ()
+        self._cycles: dict[str, tuple[_ResolutionCycle, ...]] = {}
+        self._rotation_state: dict[str, Any] | None = None
+        rotate_sources = rotate_sources or bool(resolution_weights)
+        if rotate_sources and not unique_sources:
+            raise ValueError("Source rotation requires unique_sources=True")
+        if unique_sources:
+            weights = resolution_weights or (1,)
+            if any(type(w) is not int or w < 1 for w in weights):
+                raise ValueError("resolution_weights must be positive integers")
+            if any(
+                type(r.resolution) is not int or not 0 <= r.resolution < len(weights) for r in rows
+            ):
+                raise ValueError("IndexRow.resolution outside resolution_weights")
+            if len({(row.resolution, row.sample_id) for row in rows}) != len(rows):
+                raise ValueError("Online sampling requires unique sample_id values per resolution")
+            if resolution_weights or any(row.source_group for row in rows):
+                groups: dict[str, list[int]] = {}
+                for idx, row in enumerate(rows):
+                    groups.setdefault(row.source_group or row.sample_id, []).append(idx)
+                if len(groups) < len(rows):
+                    if rotate_sources:
+                        self._cycles = {
+                            source: _source_cycle(rows, source, indices, weights, resolved_id.seed)
+                            for source, indices in groups.items()
+                        }
+                    else:
+                        self._source_options = tuple(tuple(v) for v in groups.values())
+            if len(self._cycles or self._source_options or rows) < resolved_id.dp_world_size:
+                raise ValueError("Online sampling requires at least one source per DP rank")
+            if rotate_sources:
+                digest = hashlib.blake2s()
+                for r in rows:
+                    item = (r.resolution, r.source_group, r.sample_id, r.shard, r.key)
+                    digest.update(repr(item).encode())
+                self._rotation_state = {"weights": list(weights), "index": digest.hexdigest()}
         self.rows = tuple(rows)
         self.identity = resolved_id
         self.shuffle_mode = norm_mode
@@ -69,13 +159,8 @@ class CanonicalSampler:
         self._runtime_window_cap: int | None = None
 
         shard_groups: dict[str, list[int]] = {}
-        unique_shards: list[str] = []
         for idx, row in enumerate(self.rows):
-            if row.shard not in shard_groups:
-                shard_groups[row.shard] = []
-                unique_shards.append(row.shard)
-            shard_groups[row.shard].append(idx)
-        self._unique_shards: tuple[str, ...] = tuple(unique_shards)
+            shard_groups.setdefault(row.shard, []).append(idx)
         self._shard_rows: dict[str, tuple[int, ...]] = {
             k: tuple(v) for k, v in shard_groups.items()
         }
@@ -114,14 +199,46 @@ class CanonicalSampler:
                 self._next_slot -= 1
             self._fill_window()
 
+    def _rows_for_epoch(self, epoch: int) -> list[int]:
+        """Select a window before DP sharding so replicas cannot repeat a source."""
+        if self._cycles:
+            result = []
+            for cycle in self._cycles.values():
+                options, count = _resolution_visits(cycle, epoch)
+                result.append(options[count % len(options)])
+            return result
+        if not self._source_options:
+            return list(range(len(self.rows)))
+        rng = random.Random(self.identity.seed + 1000003 * epoch + 317)
+        return [rng.choice(group) for group in self._source_options]
+
+    def visit_index(self, row: IndexRow, epoch: int) -> int:
+        """Count earlier selections of this row across all replicas in rotation mode."""
+        if epoch < 0:
+            raise ValueError("epoch must be nonnegative")
+        if self._source_options or not self.unique_sources:
+            raise ValueError("visit_index requires deterministic source rotation")
+        if not self._cycles:
+            return epoch
+        cycle = self._cycles[row.source_group or row.sample_id]
+        options, count = _resolution_visits(cycle, epoch, row.resolution)
+        completed, position = divmod(count, len(options))
+        # The next row has had exactly one visit per completed cycle.
+        if self.rows[options[position]].sample_id == row.sample_id:
+            return completed
+        for i, idx in enumerate(options):
+            if self.rows[idx].sample_id == row.sample_id:
+                return completed + int(i < position)
+        raise ValueError(f"unknown sample_id {row.sample_id!r} in source rotation")
+
     def _order_for_epoch(self, epoch: int) -> list[int]:
         if self.shuffle_mode == "global" and epoch == self.epoch and self._order:
             return self._order
         rng = random.Random(self.identity.seed + 1000003 * epoch)
-        indices = list(range(len(self.rows)))
+        indices = self._rows_for_epoch(epoch)
         rng.shuffle(indices)
         rem = len(indices) % self.identity.dp_world_size
-        if rem != 0:
+        if rem != 0 and not self.unique_sources:
             need = self.identity.dp_world_size - rem
             indices.extend(indices[:need])
         return indices[self.identity.dp_rank :: self.identity.dp_world_size]
@@ -130,19 +247,25 @@ class CanonicalSampler:
         if self.shuffle_mode == "shard_window" and epoch == self.epoch and self._epoch_slots:
             return self._epoch_slots
         rng_shards = random.Random(self.identity.seed + 1000003 * epoch)
-        shards = list(self._unique_shards)
+        shard_rows: Mapping[str, Sequence[int]] = self._shard_rows
+        if self._cycles or self._source_options:
+            selected: dict[str, list[int]] = {}
+            for idx in self._rows_for_epoch(epoch):
+                selected.setdefault(self.rows[idx].shard, []).append(idx)
+            shard_rows = selected
+        shards = list(shard_rows)
         rng_shards.shuffle(shards)
         dp_w = self.identity.dp_world_size
         dp_r = self.identity.dp_rank
 
         if len(shards) >= dp_w:
             rem = len(shards) % dp_w
-            if rem != 0:
+            if rem != 0 and not self.unique_sources:
                 shards.extend(shards[: dp_w - rem])
             slots: list[tuple[int, str, tuple[int, ...]]] = []
             for g_slot in range(dp_r, len(shards), dp_w):
                 sname = shards[g_slot]
-                inner = list(self._shard_rows[sname])
+                inner = list(shard_rows[sname])
                 random.Random(self.identity.seed + 1000003 * epoch + 7919 * g_slot + 97).shuffle(
                     inner
                 )
@@ -152,15 +275,14 @@ class CanonicalSampler:
         # Fewer distinct shards than DP ranks: slice contiguous per-shard blocks per rank
         flat: list[tuple[str, int]] = []
         for g_slot, sname in enumerate(shards):
-            inner = list(self._shard_rows[sname])
+            inner = list(shard_rows[sname])
             random.Random(self.identity.seed + 1000003 * epoch + 7919 * g_slot + 97).shuffle(inner)
             for r_idx in inner:
                 flat.append((sname, r_idx))
         rem_items = len(flat) % dp_w
-        if rem_items != 0:
+        if rem_items != 0 and not self.unique_sources:
             flat.extend(flat[: dp_w - rem_items])
-        per_rank = len(flat) // dp_w
-        chunk = flat[dp_r * per_rank : (dp_r + 1) * per_rank]
+        chunk = flat[dp_r * len(flat) // dp_w : (dp_r + 1) * len(flat) // dp_w]
         grouped_slots: list[tuple[int, str, tuple[int, ...]]] = []
         cur_name = ""
         cur_rows: list[int] = []
@@ -230,6 +352,7 @@ class CanonicalSampler:
         self.epoch = epoch
         self.cursor = 0
         if self.shuffle_mode == "global":
+            self._order = []
             self._order = self._order_for_epoch(epoch)
             self._epoch_slots = []
             self._next_slot = 0
@@ -415,6 +538,8 @@ class CanonicalSampler:
             "dp_world_size": self.identity.dp_world_size,
             "seed": self.identity.seed,
         }
+        if self._rotation_state is not None:
+            payload["source_rotation"] = deepcopy(self._rotation_state)
         if self.shuffle_mode == "shard_window":
             payload["active_shard_window"] = self.active_shard_window
             payload["next_slot"] = self._next_slot
@@ -424,6 +549,10 @@ class CanonicalSampler:
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         if state.get("schema") != "solar_video.sampler.v1":
             raise ValueError(f"unsupported sampler checkpoint schema: {state.get('schema')!r}")
+        if state.get("source_rotation") != self._rotation_state or (
+            self._rotation_state is not None and state.get("seed") != self.identity.seed
+        ):
+            raise ValueError("source rotation, resolution weights, seed or index changed on resume")
         saved_mode = _normalize_shuffle_mode(str(state.get("shuffle_mode", "global")))
         if saved_mode != self.shuffle_mode:
             raise ValueError(
@@ -519,12 +648,18 @@ class ShardWindowSampler(CanonicalSampler):
         *,
         identity: ReaderIdentity | None = None,
         active_shard_window: int = DEFAULT_ACTIVE_SHARD_WINDOW,
+        unique_sources: bool = False,
+        rotate_sources: bool = False,
+        resolution_weights: tuple[int, ...] = (),
     ) -> None:
         super().__init__(
             rows,
             identity=identity,
             shuffle_mode="shard_window",
             active_shard_window=active_shard_window,
+            unique_sources=unique_sources,
+            rotate_sources=rotate_sources,
+            resolution_weights=resolution_weights,
         )
 
 

@@ -59,6 +59,10 @@ def swiglu_fused_enabled() -> bool:
 
 @functools.cache
 def _get_triton_bundle() -> Any | None:
+    # Triton 3.3 resolves kernel dependencies through module globals, not closures.
+    # Bind them here to keep Torch and Triton optional at module import time.
+    global tl, _libdevice, _bf16
+
     try:
         import torch
         import triton

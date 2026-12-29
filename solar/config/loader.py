@@ -273,6 +273,10 @@ def load_config(
     _validate_top_level(values)
     resolve_weight_sources(values)
     _validate_json_value(values)
+    if values["model"].get("family") == "solar_video" and values["action"] == "train":
+        from solar.backends.solar_video.config import resolve_parallel_config
+
+        values = resolve_parallel_config(values)
 
     # Import lazily to keep configuration loading usable without torch.
     from .routes import validate_route

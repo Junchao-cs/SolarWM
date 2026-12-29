@@ -38,6 +38,7 @@ from solar.backends.solar_video.modeling.geometry import (
 from solar.backends.solar_video.modeling.layout import (
     CausalJointLayout,
     PackedCausalJointLayout,
+    SegmentSpec,
     build_causal_joint_layout,
     build_packed_causal_joint_layout,
     estimate_causal_tokens,
@@ -51,11 +52,12 @@ from solar.backends.solar_video.modeling.segmented_attention import (
     stage1_prefix_reuse_enabled,
 )
 
+from .geometry import use_packed_grid
 from .objectives import (
-    inverse_cfg_velocity,
     joint_flow_matching_loss,
     masked_feature_mse,
-    slice_image_only_prompt,
+    scheduled_inverse_cfg,
+    unconditional_prompt,
 )
 from .resampling_forcing import (
     ResamplingDocBank,
@@ -74,6 +76,14 @@ class CausalJointInputs:
     prompt: torch.Tensor
     tags: torch.Tensor
     anchor: torch.Tensor
+    segments: SegmentSpec | None = None
+
+    def prefix(self, count: int) -> CausalJointInputs:
+        if self.segments is None or count == len(self.segments.video_ends):
+            return self
+        spec = self.segments.prefix(count)
+        keep = sum(spec.text_lengths) if spec.text_lengths else self.tags.numel()
+        return replace(self, prompt=self.prompt[:, :keep], tags=self.tags[:keep], segments=spec)
 
 
 @dataclass(frozen=True)
@@ -86,6 +96,7 @@ class _PreparedCausalSample:
     noisy_valid: torch.Tensor
     num_noisy_chunks: int
     noisy_audio_sizes: tuple[int, ...]
+    noisy_video_sizes: tuple[int, ...]
     has_supervised_audio: bool
     rf_draw: SampleResamplingDraw | None = None
 
@@ -114,8 +125,8 @@ class Stage1Core:
         uncond_text_token_tags: torch.Tensor | None = None,
         loss_reduction: str = "sample_mean",
     ) -> None:
-        if train_target_latents % 5 != 0 or train_target_latents < 5:
-            raise ValueError("Stage 1 / 1.5 train_target_latents must be a positive multiple of 5")
+        if train_target_latents % 5 not in (0, 2) or train_target_latents < 5:
+            raise ValueError("Stage 1 / 1.5 train_target_latents must have form 5n or 5n+2")
         if loss_reduction not in {"sample_mean", "token_mean"}:
             raise ValueError(f"unsupported loss_reduction {loss_reduction!r}")
         norm_hist = str(causal_training_history).strip().lower()
@@ -180,6 +191,7 @@ class Stage1Core:
         self.inverse_cfg_enabled = bool(inv_raw.get("enabled", False))
         self.inverse_cfg_scale = float(inv_raw.get("scale", 3.5))
         self.inverse_cfg_audio_scale = float(inv_raw.get("audio_scale", self.inverse_cfg_scale))
+        self.inverse_cfg_schedule = str(inv_raw.get("schedule", "constant"))
         self.inverse_cfg_sigma_min = float(inv_raw.get("sigma_min", 0.15))
         self.inverse_cfg_drop_text_prob = float(inv_raw.get("drop_text_prob", 0.0))
         self.inverse_cfg_uncond_mode = str(inv_raw.get("uncond_mode", "image_only")).lower()
@@ -235,23 +247,31 @@ class Stage1Core:
     def _inputs(
         self, batch: PreencodedSample, generator: torch.Generator | None
     ) -> CausalJointInputs:
-        anchor = batch.anchor_latents.unsqueeze(0).to(device=self.device, dtype=torch.float32)
         prompt = batch.prompt_embeds.unsqueeze(0).to(device=self.device, dtype=torch.bfloat16)
         tags = batch.text_token_tags.to(device=self.device, dtype=torch.long)
-        self._broadcast(anchor, prompt, tags)
-        kna = self.keyframe_noise_augmentation
-        anchor_aug = kna * anchor + (1.0 - kna) * self._noise(tuple(anchor.shape), generator)
-        return CausalJointInputs(
-            prompt=prompt,
-            tags=tags,
-            anchor=patchify_video(anchor_aug, patch_size=self.patch_size),
-        )
+        self._broadcast(prompt, tags)
+        if batch.has_anchor:
+            anchor = batch.anchor_latents.unsqueeze(0).to(device=self.device, dtype=torch.float32)
+            self._broadcast(anchor)
+            kna = self.keyframe_noise_augmentation
+            anchor_aug = kna * anchor + (1.0 - kna) * self._noise(tuple(anchor.shape), generator)
+            rows = patchify_video(anchor_aug, patch_size=self.patch_size)
+        else:
+            pt, ph, pw = self.patch_size
+            rows = torch.empty((1, 0, self.latent_channels * pt * ph * pw), device=self.device)
+        return CausalJointInputs(prompt=prompt, tags=tags, anchor=rows, segments=batch.segments)
 
     def _audio_target(
         self, batch: PreencodedSample, *, total_chunks: int | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        chunks = self.train_chunks if total_chunks is None else int(total_chunks)
-        target_steps = audio_edge(chunks)
+        chunks = (
+            (len(batch.segments.video_ends) if batch.segments else self.train_chunks)
+            if total_chunks is None
+            else int(total_chunks)
+        )
+        target_steps = (
+            batch.segments.audio_ends[chunks - 1] if batch.segments else audio_edge(chunks)
+        )
         if self.audio_enabled and batch.has_audio and batch.audio_latents is not None:
             raw_lat = batch.audio_latents.to(device=self.device, dtype=torch.float32)
             cur_steps = int(raw_lat.shape[-1])
@@ -304,7 +324,10 @@ class Stage1Core:
             sink_latents = 0
             compact_hist = False
         key = (
+            self.latent_height,
+            self.latent_width,
             tags_tuple,
+            inputs.segments,
             int(chunks),
             bool(current_only),
             num_clean_chunks,
@@ -318,6 +341,7 @@ class Stage1Core:
             built = build_causal_joint_layout(
                 tags_tuple,
                 chunks=int(chunks),
+                segments=inputs.segments,
                 current_only=bool(current_only),
                 num_clean_chunks=num_clean_chunks,
                 lower_triangular=bool(lower_triangular),
@@ -337,27 +361,33 @@ class Stage1Core:
 
     def packed_layout(
         self,
-        specs: Sequence[tuple[torch.Tensor, int, int | None]],
+        specs: Sequence[
+            tuple[torch.Tensor, int, int | None]
+            | tuple[torch.Tensor, int, int | None, SegmentSpec | None]
+        ],
         *,
         pad_to_length: int | None = None,
     ) -> PackedCausalJointLayout:
-        max_c = max((int(c_tot) for _tags, c_tot, _s in specs), default=1)
+        max_c = max((int(spec[1]) for spec in specs), default=1)
         eff_prior = self.effective_training_prior_chunks(max_c)
         hasher = hashlib.blake2s()
+        hasher.update(f"grid={self.latent_height}x{self.latent_width}|".encode())
         hasher.update(
             (
                 f"mode={self.forcing_mode}|w={eff_prior}|"
                 f"rt={self._routing_top_k}|pad={pad_to_length}|n={len(specs)}|"
             ).encode()
         )
-        np_specs: list[tuple[Any, int, int | None]] = []
-        for tags, total_chunks, split_idx in specs:
+        np_specs = []
+        for item in specs:
+            tags, total_chunks, split_idx = item[:3]
+            segments = item[3] if len(item) == 4 else None
             tags_np = tags.detach().cpu().long().numpy()
             c_tot = int(total_chunks)
             s_val = None if split_idx is None else int(split_idx)
             hasher.update(tags_np.tobytes())
-            hasher.update(f":{c_tot}:{s_val};".encode())
-            np_specs.append((tags_np, c_tot, s_val))
+            hasher.update(f":{c_tot}:{s_val}:{segments};".encode())
+            np_specs.append((tags_np, c_tot, s_val, segments))
         key = hasher.hexdigest()
         if key not in self._packed_layouts:
             built = build_packed_causal_joint_layout(
@@ -391,6 +421,7 @@ class Stage1Core:
         ends: tuple[Any, Any] | None = None,
         attention_mask: Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        inputs = inputs.prefix(chunks)
         layout = self.layout(
             inputs,
             chunks,
@@ -544,15 +575,25 @@ class Stage1Core:
         return pred_v, pred_a
 
     def _uncond_inputs(self, inputs: CausalJointInputs) -> CausalJointInputs:
-        if self.inverse_cfg_uncond_mode == "image_only":
-            uc_prompt, uc_tags = slice_image_only_prompt(inputs.prompt, inputs.tags)
-        else:
-            assert self.uncond_prompt_embeds is not None and self.uncond_text_token_tags is not None
-            uc_prompt = self.uncond_prompt_embeds.to(device=self.device, dtype=torch.bfloat16)
-            if uc_prompt.ndim == 2:
-                uc_prompt = uc_prompt.unsqueeze(0)
-            uc_tags = self.uncond_text_token_tags.to(device=self.device, dtype=torch.long)
-        return CausalJointInputs(prompt=uc_prompt, tags=uc_tags, anchor=inputs.anchor)
+        prompt, tags, segments = unconditional_prompt(
+            inputs.prompt,
+            inputs.tags,
+            inputs.segments,
+            image_only=self.inverse_cfg_uncond_mode == "image_only" and inputs.anchor.shape[1] > 0,
+            empty_prompt=self.uncond_prompt_embeds,
+            empty_tags=self.uncond_text_token_tags,
+        )
+        return replace(inputs, prompt=prompt, tags=tags, segments=segments)
+
+    def _guided_velocity(self, cond, uncond, sigma, *, audio=False):
+        return scheduled_inverse_cfg(
+            cond,
+            uncond,
+            sigma,
+            scale=self.inverse_cfg_audio_scale if audio else self.inverse_cfg_scale,
+            sigma_min=self.inverse_cfg_sigma_min,
+            schedule=self.inverse_cfg_schedule,
+        )
 
     def _prepare_sample(
         self,
@@ -566,13 +607,27 @@ class Stage1Core:
             raise ValueError("Stage 1 / 1.5 training requires target_latents")
         inputs = self._inputs(batch, generator)
         raw_v = batch.target_latents.unsqueeze(0).to(device=self.device, dtype=torch.float32)
-        total_chunks = int(raw_v.shape[2]) // 5
+        total_chunks = (
+            len(batch.segments.video_ends) if batch.segments else int(raw_v.shape[2]) // 5
+        )
         if total_chunks < 1:
             raise ValueError(
                 f"Stage 1 / 1.5 sample {batch.sample_id!r} requires >= 5 target latents "
                 f"(at least 1 causal chunk), got {raw_v.shape[2]}"
             )
-        video = raw_v[:, :, : 5 * total_chunks].contiguous()
+        segments = batch.causal_segments(total_chunks)
+        inputs = replace(inputs, segments=segments)
+        if batch.segments and batch.segments.video_ends[-1] != raw_v.shape[2]:
+            raise ValueError("Segment boundaries must cover the full target")
+        v_edges = (
+            (0, *segments.video_ends) if segments else tuple(range(0, 5 * total_chunks + 1, 5))
+        )
+        a_edges = (
+            (0, *segments.audio_ends)
+            if segments
+            else tuple(audio_edge(i) for i in range(total_chunks + 1))
+        )
+        video = raw_v[:, :, : v_edges[-1]].contiguous()
         self._broadcast(video)
         audio, valid = self._audio_target(batch, total_chunks=total_chunks)
         rf_stats: dict[str, float] = {}
@@ -587,6 +642,7 @@ class Stage1Core:
                     self,
                     cfg=self.resampling_forcing,
                     num_history_chunks=hist_chunks,
+                    segments=segments,
                     video_channels=int(video.shape[1]),
                     generator=generator,
                 )
@@ -610,7 +666,10 @@ class Stage1Core:
                     noisy_target=clean_full,
                     noisy_valid=valid,
                     num_noisy_chunks=total_chunks,
-                    noisy_audio_sizes=audio_chunk_sizes(total_chunks),
+                    noisy_audio_sizes=segments.audio_sizes
+                    if segments
+                    else audio_chunk_sizes(total_chunks),
+                    noisy_video_sizes=segments.video_sizes if segments else (5,) * total_chunks,
                     has_supervised_audio=has_aud,
                     rf_draw=rf_draw,
                 ),
@@ -630,18 +689,14 @@ class Stage1Core:
             self._broadcast(split_t)
             split_idx = int(split_t.item())
 
-        if self.forcing_mode == "single_chunk_tf":
-            v0, v1 = 5 * split_idx, 5 * (split_idx + 1)
-            a0, a1 = audio_edge(split_idx), audio_edge(split_idx + 1)
-            num_noisy = 1
-            a_sizes = (a1 - a0,)
-        else:
-            # upgraded_df: chunks [0 .. split_idx - 1] clean,
-            # chunks [split_idx .. total_chunks - 1] noisy
-            v0, v1 = 5 * split_idx, 5 * total_chunks
-            a0, a1 = audio_edge(split_idx), audio_edge(total_chunks)
-            num_noisy = total_chunks - split_idx
-            a_sizes = audio_chunk_sizes(total_chunks)[split_idx:]
+        # DF supervises the suffix. SCTF uses only the sampled target and its history.
+        end = split_idx + 1 if self.forcing_mode == "single_chunk_tf" else total_chunks
+        inputs = inputs.prefix(end)
+        v0, v1 = v_edges[split_idx], v_edges[end]
+        a0, a1 = a_edges[split_idx], a_edges[end]
+        num_noisy = end - split_idx
+        a_sizes = tuple(a_edges[k + 1] - a_edges[k] for k in range(split_idx, end))
+        v_sizes = tuple(v_edges[k + 1] - v_edges[k] for k in range(split_idx, end))
 
         clean_part = (
             (video[:, :, :v0].contiguous(), audio[:, :, :a0].contiguous())
@@ -653,25 +708,18 @@ class Stage1Core:
                 self,
                 cfg=self.resampling_forcing,
                 num_history_chunks=split_idx,
+                segments=inputs.segments,
                 video_channels=int(video.shape[1]),
                 generator=generator,
             )
             if not defer_resampling:
-                if clean_part is not None:
-                    clean_part, rf_stats = resample_joint_history(
-                        self,
-                        inputs,
-                        clean_part,
-                        cfg=self.resampling_forcing,
-                        doc_bank_cache=self._rf_doc_banks,
-                        num_history_chunks=split_idx,
-                        pre_drawn=rf_draw,
-                    )
-                else:
-                    rf_stats = {
-                        "resampling_active": 1.0 if rf_draw.prob_accepted else 0.0,
-                        "resampled_chunks": 0.0,
-                    }
+                cleaned, rf_stats = resample_packed_joint_histories(
+                    self,
+                    [(inputs, clean_part, rf_draw)],
+                    cfg=self.resampling_forcing,
+                    doc_bank_cache=self._rf_doc_banks,
+                )
+                clean_part = cleaned[0]
 
         noisy_target = (video[:, :, v0:v1].contiguous(), audio[:, :, a0:a1].contiguous())
         noisy_valid = valid[:, :, a0:a1].contiguous()
@@ -686,6 +734,7 @@ class Stage1Core:
                 noisy_valid=noisy_valid,
                 num_noisy_chunks=num_noisy,
                 noisy_audio_sizes=a_sizes,
+                noisy_video_sizes=v_sizes,
                 has_supervised_audio=has_aud,
                 rf_draw=rf_draw,
             ),
@@ -706,6 +755,7 @@ class Stage1Core:
         a_parts.append(noisy_pair[1].flatten(1, 2))
         return torch.cat(v_parts, dim=1), torch.cat(a_parts, dim=1)
 
+    @use_packed_grid
     def forward_packed_loss(
         self,
         batch: PackedSampleBatch | Sequence[PreencodedSample],
@@ -729,8 +779,6 @@ class Stage1Core:
             resolved_pad = pad_to_tokens
             resolved_chunks = () if presampled_chunks is None else tuple(presampled_chunks)
 
-        if not samples:
-            raise ValueError("forward_packed_loss requires at least one sample")
         if sample_noise_seeds is not None and len(sample_noise_seeds) != len(samples):
             raise ValueError("sample_noise_seeds length must match number of packed samples")
         if resolved_chunks and len(resolved_chunks) != len(samples):
@@ -828,7 +876,9 @@ class Stage1Core:
 
                 repeats = torch.tensor(prep.noisy_audio_sizes, device=self.device, dtype=torch.long)
                 base_sigmas = (
-                    base_u.repeat_interleave(5).reshape(1, 1, -1, 1, 1),
+                    base_u.repeat_interleave(
+                        torch.tensor(prep.noisy_video_sizes, device=self.device)
+                    ).reshape(1, 1, -1, 1, 1),
                     base_u.repeat_interleave(repeats).reshape(1, 1, -1, 1),
                 )
                 sigs = tuple(
@@ -855,7 +905,12 @@ class Stage1Core:
             uc_ap_list: list[torch.Tensor] | None = None
             if self.inverse_cfg_enabled:
                 uc_specs = [
-                    (uc_inputs_list[i].tags, preps[i].total_chunks, preps[i].split_idx)
+                    (
+                        uc_inputs_list[i].tags,
+                        preps[i].total_chunks,
+                        preps[i].split_idx,
+                        uc_inputs_list[i].segments,
+                    )
                     for i in range(num_samples)
                 ]
                 uc_active = sum(
@@ -866,9 +921,10 @@ class Stage1Core:
                         self.latent_width,
                         forcing_mode=self.forcing_mode,
                         sampled_chunk=(s_idx if self.forcing_mode == "single_chunk_tf" else None),
+                        segments=spec,
                         patch_size=self.patch_size,
                     )
-                    for uc_t, c_tot, s_idx in uc_specs
+                    for uc_t, c_tot, s_idx, spec in uc_specs
                 )
                 uc_pad = max(int(resolved_pad), uc_active) if resolved_pad is not None else None
                 uc_layout = self.packed_layout(uc_specs, pad_to_length=uc_pad)
@@ -882,21 +938,14 @@ class Stage1Core:
                         audio_ts=model_a_ts,
                     )
 
-            main_prompts = [
-                uc_inputs_list[i].prompt
-                if (self.inverse_cfg_enabled and drop_flags[i])
-                else preps[i].inputs.prompt
-                for i in range(num_samples)
+            main_inputs = [
+                uc_inputs_list[i] if self.inverse_cfg_enabled and drop_flags[i] else prep.inputs
+                for i, prep in enumerate(preps)
             ]
+            main_prompts = [inp.prompt for inp in main_inputs]
             main_specs = [
-                (
-                    uc_inputs_list[i].tags
-                    if (self.inverse_cfg_enabled and drop_flags[i])
-                    else preps[i].inputs.tags,
-                    preps[i].total_chunks,
-                    preps[i].split_idx,
-                )
-                for i in range(num_samples)
+                (inp.tags, prep.total_chunks, prep.split_idx, inp.segments)
+                for inp, prep in zip(main_inputs, preps, strict=True)
             ]
             main_active = sum(
                 estimate_causal_tokens(
@@ -906,9 +955,10 @@ class Stage1Core:
                     self.latent_width,
                     forcing_mode=self.forcing_mode,
                     sampled_chunk=(s_idx if self.forcing_mode == "single_chunk_tf" else None),
+                    segments=spec,
                     patch_size=self.patch_size,
                 )
-                for t, c_tot, s_idx in main_specs
+                for t, c_tot, s_idx, spec in main_specs
             )
             main_pad = max(int(resolved_pad), main_active) if resolved_pad is not None else None
             main_layout = self.packed_layout(main_specs, pad_to_length=main_pad)
@@ -932,24 +982,14 @@ class Stage1Core:
                 sigs = sigmas_list[i]
                 if self.inverse_cfg_enabled and not drop_flags[i]:
                     assert uc_vp_list is not None and uc_ap_list is not None
-                    v_mask = sigs[0] >= self.inverse_cfg_sigma_min
-                    if bool(v_mask.any()):
-                        inv_vp = inverse_cfg_velocity(
-                            cond_vp_list[i], uc_vp_list[i], scale=self.inverse_cfg_scale
-                        )
-                        eff_vp = torch.where(v_mask, inv_vp, eff_vp)
-                    if self.audio_enabled and self.inverse_cfg_audio_scale > 1.0:
-                        a_mask = sigs[1] >= self.inverse_cfg_sigma_min
-                        if bool(a_mask.any()):
-                            inv_ap = inverse_cfg_velocity(
-                                cond_ap_list[i], uc_ap_list[i], scale=self.inverse_cfg_audio_scale
-                            )
-                            eff_ap = torch.where(a_mask, inv_ap, eff_ap)
+                    eff_vp = self._guided_velocity(eff_vp, uc_vp_list[i], sigs[0])
+                    if self.audio_enabled:
+                        eff_ap = self._guided_velocity(eff_ap, uc_ap_list[i], sigs[1], audio=True)
 
                 t_v = preps[i].noisy_target[0].float() - noises[i][0].float()
                 t_a = preps[i].noisy_target[1].float() - noises[i][1].float()
                 v_losses.append((eff_vp - t_v).square().mean())
-                sup_v_tokens.append(5 * preps[i].num_noisy_chunks * rp)
+                sup_v_tokens.append(preps[i].noisy_target[0].shape[2] * rp)
                 if self.audio_enabled and preps[i].has_supervised_audio:
                     sup_a_losses.append(
                         masked_feature_mse(
@@ -1022,7 +1062,12 @@ class Stage1Core:
                 inst_vels.append(iv)
 
             main_specs = [
-                (preps[i].inputs.tags, preps[i].total_chunks, preps[i].split_idx)
+                (
+                    preps[i].inputs.tags,
+                    preps[i].total_chunks,
+                    preps[i].split_idx,
+                    preps[i].inputs.segments,
+                )
                 for i in range(num_samples)
             ]
             main_active = sum(
@@ -1033,9 +1078,10 @@ class Stage1Core:
                     self.latent_width,
                     forcing_mode=self.forcing_mode,
                     sampled_chunk=(s_idx if self.forcing_mode == "single_chunk_tf" else None),
+                    segments=spec,
                     patch_size=self.patch_size,
                 )
-                for t, c_tot, s_idx in main_specs
+                for t, c_tot, s_idx, spec in main_specs
             )
             main_pad = max(int(resolved_pad), main_active) if resolved_pad is not None else None
             main_layout = self.packed_layout(main_specs, pad_to_length=main_pad)
@@ -1162,7 +1208,7 @@ class Stage1Core:
                 err_v = (pred_v_list[i].float() - targets_list[i][0].float()).square()
                 w_v = 1.0 / (err_v.detach().mean() + 1e-3)
                 v_losses.append((w_v * err_v).mean())
-                sup_v_tokens.append(5 * preps[i].num_noisy_chunks * rp)
+                sup_v_tokens.append(preps[i].noisy_target[0].shape[2] * rp)
                 if self.audio_enabled and preps[i].has_supervised_audio:
                     sup_a_losses.append(
                         masked_feature_mse(
@@ -1259,7 +1305,11 @@ class Stage1Core:
             lower_tri = True
 
         reuse_ctx: dict[str, Any] | None = None
-        if self.objective == "anyflow_forward_map" and stage1_prefix_reuse_enabled():
+        if (
+            self.objective == "anyflow_forward_map"
+            and prep.inputs.segments is None
+            and stage1_prefix_reuse_enabled()
+        ):
             full_layout = self.layout(
                 prep.inputs,
                 active_chunks,
@@ -1357,7 +1407,9 @@ class Stage1Core:
 
             repeats = torch.tensor(prep.noisy_audio_sizes, device=self.device, dtype=torch.long)
             base_sigmas = (
-                base_u.repeat_interleave(5).reshape(1, 1, -1, 1, 1),
+                base_u.repeat_interleave(
+                    torch.tensor(prep.noisy_video_sizes, device=self.device)
+                ).reshape(1, 1, -1, 1, 1),
                 base_u.repeat_interleave(repeats).reshape(1, 1, -1, 1),
             )
 
@@ -1391,17 +1443,9 @@ class Stage1Core:
                 eff_vp = cond_vp.float()
                 eff_ap = cond_ap.float()
                 if not drop_text:
-                    v_mask = sigmas[0] >= self.inverse_cfg_sigma_min
-                    if bool(v_mask.any()):
-                        inv_vp = inverse_cfg_velocity(cond_vp, uc_vp, scale=self.inverse_cfg_scale)
-                        eff_vp = torch.where(v_mask, inv_vp, eff_vp)
-                    if self.audio_enabled and self.inverse_cfg_audio_scale > 1.0:
-                        a_mask = sigmas[1] >= self.inverse_cfg_sigma_min
-                        if bool(a_mask.any()):
-                            inv_ap = inverse_cfg_velocity(
-                                cond_ap, uc_ap, scale=self.inverse_cfg_audio_scale
-                            )
-                            eff_ap = torch.where(a_mask, inv_ap, eff_ap)
+                    eff_vp = self._guided_velocity(eff_vp, uc_vp, sigmas[0])
+                    if self.audio_enabled:
+                        eff_ap = self._guided_velocity(eff_ap, uc_ap, sigmas[1], audio=True)
                 targets = tuple(
                     c.float() - n.float() for c, n in zip(prep.noisy_target, noise, strict=True)
                 )
@@ -1455,31 +1499,48 @@ class Stage1Core:
         *,
         noise_seed: int = 42,
         num_inference_steps: int | None = None,
-        decode_latents: int = 47,
+        decode_latents: int | None = None,
     ) -> GeneratedLatents:
-        """Autoregressively stream 5-latent chunks to produce ``decode_latents`` frames."""
+        """Generate each segment with only the available prompt and media prefix."""
 
         is_fm = self.objective == "flow_matching"
         steps = (30 if is_fm else 4) if num_inference_steps is None else int(num_inference_steps)
-        rollout_latents = decode_latents + 3
-        if rollout_latents % 5 != 0:
-            raise ValueError(f"decode_latents={decode_latents} + 3 must be divisible by 5")
-        total_chunks = rollout_latents // 5
+        if batch.segments is not None:
+            if decode_latents is not None and decode_latents != batch.segments.video_ends[-1]:
+                raise ValueError("decode_latents must match the final video segment boundary")
+            decode_latents = batch.segments.video_ends[-1]
+            total_chunks = len(batch.segments.video_ends)
+        else:
+            decode_latents = 47 if decode_latents is None else decode_latents
+            rollout_latents = decode_latents + 3
+            if rollout_latents % 5 != 0:
+                raise ValueError(f"decode_latents={decode_latents} + 3 must be divisible by 5")
+            total_chunks = rollout_latents // 5
 
         generator = torch.Generator(device=self.device).manual_seed(int(noise_seed))
-        inputs = self._inputs(batch, generator)
+        segments = batch.causal_segments(total_chunks)
+        inputs = replace(self._inputs(batch, generator), segments=segments)
+        v_sizes = segments.video_sizes if segments else (5,) * total_chunks
+        a_sizes = segments.audio_sizes if segments else audio_chunk_sizes(total_chunks)
         video_chunks: list[torch.Tensor] = []
         audio_chunks: list[torch.Tensor] = []
         shifts = (self.video_timestep_shift, self.audio_timestep_shift)
 
         win_prior = self.rollout_max_prior_clean_chunks
-        sink_f = self.video_sink_latents
+        sink_f = min(self.video_sink_latents, v_sizes[0])
 
         for chunk in range(total_chunks):
-            a_len = audio_edge(chunk + 1) - audio_edge(chunk)
+            a_len = a_sizes[chunk]
             current = (
                 self._noise(
-                    (1, self.latent_channels, 5, self.latent_height, self.latent_width), generator
+                    (
+                        1,
+                        self.latent_channels,
+                        v_sizes[chunk],
+                        self.latent_height,
+                        self.latent_width,
+                    ),
+                    generator,
                 ),
                 self._noise((1, 2, a_len, 32), generator),
             )
@@ -1520,7 +1581,11 @@ class Stage1Core:
             audio_chunks.append(current[1])
 
         full_v = torch.cat(video_chunks, dim=2)[:, :, :decode_latents].contiguous()
-        target_a_steps = audio_latents_for_video(latent_frames_to_pixel_frames(decode_latents))
+        target_a_steps = (
+            segments.audio_ends[-1]
+            if batch.segments
+            else audio_latents_for_video(latent_frames_to_pixel_frames(decode_latents))
+        )
         full_a = (
             torch.cat(audio_chunks, dim=2)[:, :, :target_a_steps][0].permute(0, 2, 1).contiguous()
             if self.audio_enabled

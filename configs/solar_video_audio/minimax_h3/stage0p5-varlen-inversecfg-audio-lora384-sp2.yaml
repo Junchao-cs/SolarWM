@@ -9,7 +9,6 @@ model:
   transformer_device_map: null
   training_mode: lora
   torch_dtype: bfloat16
-  load_conditioners: false
   attention_head_dim: 128
   latent_channels: 24
   latent_height: 48
@@ -31,6 +30,15 @@ model:
   training_assistant: null
 data:
   input_mode: preencoded
+  text_encoding: online
+  t2va_prob: 0.7
+  shot_mode: single
+  window_sampling: rotate
+  chunking:
+    mode: fixed
+    duration_sec: 5.0
+    min_duration_sec: 10.0
+    max_duration_sec: 15.0
   format: webdataset
   dataset_name: solar_video_preencoded_wds
   variable_length: true
@@ -63,10 +71,11 @@ data:
   prefetch_factor: 2
   shuffle_mode: shard_window
   active_shard_window: 32
-  t2va_prob: 0.5
 distributed:
   world_size: 256
-  sequence_parallel_size: 2
+  sequence_parallel_size:
+    single: 2
+    multi: 8
   context_parallel_size: 1
   sp_peers_share_sample: true
   sp_peers_share_rng: true
@@ -77,7 +86,7 @@ train:
   precision: bfloat16
   micro_batch_size: 1
   gradient_accumulation_steps: 1
-  global_batch_size: 128
+  global_batch_size: auto
   max_steps: 10000
   speedup: true
   sequence_packing:
@@ -98,9 +107,9 @@ train:
   audio_loss_weight: 1.0
   audio_loss_normalization: sample_mean
   inverse_cfg:
+    schedule: constant
     enabled: true
     uncond_mode: image_only
-    uncond_cache_path: data/solar_video/empty-prompt.safetensors
     scale: 3.5
     audio_scale: 3.5
     sigma_min: 0.15

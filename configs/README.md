@@ -25,6 +25,19 @@ Set model, data and output paths in a local copy or override them at launch with
 ## Browse configurations
 
 <details>
+<summary><strong>solar_video</strong> · Text and image conditioning with stereo audio</summary>
+
+The [seven MiniMax-H3 recipes](solar_video_audio/minimax_h3/) use preencoded audio
+and video with online text encoding. All three stages default to 70% text-only
+conditioning and 30% first-frame conditioning. Set `data.shot_mode=multi` for
+shot captions and `data.chunking.mode=variable` to group whole shots. The default
+uses one prompt per clip and five-second segments. See the
+[shard format and examples](../docs/solar_video/README.md#choose-prompts-and-segment-lengths)
+before switching modes.
+
+</details>
+
+<details>
 <summary><strong>SolarRenderer</strong> · Structure control and four-step sampling</summary>
 
 All four YAMLs train MiniMax-H3 adapters. The control LoRA follows the structure video.

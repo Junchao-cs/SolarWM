@@ -25,6 +25,7 @@ from solar.backends.solar_video.modeling.geometry import (
 from solar.backends.solar_video.modeling.layout import (
     BidirectionalLayout,
     PackedBidirectionalLayout,
+    SegmentSpec,
     build_bidirectional_layout,
     build_packed_bidirectional_layout,
     build_packed_row_timesteps,
@@ -34,7 +35,8 @@ from solar.backends.solar_video.modeling.layout import (
     unpatchify_video,
 )
 
-from .objectives import inverse_cfg_velocity, masked_feature_mse, slice_image_only_prompt
+from .geometry import use_packed_grid
+from .objectives import masked_feature_mse, scheduled_inverse_cfg, unconditional_prompt
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,7 @@ class Stage0p5Core:
         inverse_cfg_scale: float = 3.5,
         inverse_cfg_audio_scale: float | None = None,
         inverse_cfg_sigma_min: float = 0.15,
+        inverse_cfg_schedule: str = "constant",
         inverse_cfg_drop_text_prob: float = 0.0,
         inverse_cfg_uncond_mode: str = "image_only",
         uncond_prompt_embeds: torch.Tensor | None = None,
@@ -122,6 +125,9 @@ class Stage0p5Core:
             else float(inverse_cfg_audio_scale)
         )
         self.inverse_cfg_sigma_min = float(inverse_cfg_sigma_min)
+        self.inverse_cfg_schedule = str(inverse_cfg_schedule).strip().lower()
+        if self.inverse_cfg_schedule not in {"constant", "sigma"}:
+            raise ValueError(f"unsupported inverse CFG schedule {inverse_cfg_schedule!r}")
         self.inverse_cfg_drop_text_prob = float(inverse_cfg_drop_text_prob)
         self.inverse_cfg_uncond_mode = str(inverse_cfg_uncond_mode).strip().lower()
         self.uncond_prompt_embeds = uncond_prompt_embeds
@@ -154,13 +160,16 @@ class Stage0p5Core:
         num_latents: int | None = None,
         audio_steps: int | None = None,
         has_anchor: bool = True,
+        segments: SegmentSpec | None = None,
     ) -> BidirectionalLayout:
         t_lat = self.encoded_latents if num_latents is None else int(num_latents)
         a_steps = self.audio_steps if audio_steps is None else int(audio_steps)
         anc_flag = int(bool(has_anchor))
         tags_np = tags.detach().cpu().long().numpy()
         key = hashlib.blake2s(
-            tags_np.tobytes() + f":{t_lat}:{a_steps}:{anc_flag}".encode()
+            tags_np.tobytes()
+            + f":{self.latent_height}:{self.latent_width}".encode()
+            + f":{t_lat}:{a_steps}:{anc_flag}:{segments}".encode()
         ).hexdigest()
         if key not in self._layouts:
             built = build_bidirectional_layout(
@@ -171,6 +180,7 @@ class Stage0p5Core:
                 a_steps,
                 patch_size=self.patch_size,
                 has_anchor=bool(has_anchor),
+                segments=segments,
             ).to(self.device)
             self._layouts[key] = built
             while len(self._layouts) > 16:
@@ -180,15 +190,23 @@ class Stage0p5Core:
 
     def packed_layout(
         self,
-        specs: Sequence[tuple[torch.Tensor, int, int] | tuple[torch.Tensor, int, int, bool]],
+        specs: Sequence[
+            tuple[torch.Tensor, int, int]
+            | tuple[torch.Tensor, int, int, bool]
+            | tuple[torch.Tensor, int, int, bool, SegmentSpec | None]
+        ],
         *,
         pad_to_length: int | None = None,
     ) -> PackedBidirectionalLayout:
         hasher = hashlib.blake2s()
+        hasher.update(f"grid={self.latent_height}x{self.latent_width}|".encode())
         hasher.update(f"pad={pad_to_length}|n={len(specs)}|".encode())
-        np_specs: list[tuple[Any, int, int, bool]] = []
+        np_specs: list[tuple[Any, int, int, bool, SegmentSpec | None]] = []
         for item in specs:
-            if len(item) == 4:
+            segments = None
+            if len(item) == 5:
+                tags, num_latents, audio_steps, item_has_anchor, segments = item
+            elif len(item) == 4:
                 tags, num_latents, audio_steps, item_has_anchor = item
             else:
                 tags, num_latents, audio_steps = item
@@ -198,8 +216,8 @@ class Stage0p5Core:
             a_steps = int(audio_steps)
             anc_flag = bool(item_has_anchor)
             hasher.update(tags_np.tobytes())
-            hasher.update(f":{t_lat}:{a_steps}:{int(anc_flag)};".encode())
-            np_specs.append((tags_np, t_lat, a_steps, anc_flag))
+            hasher.update(f":{t_lat}:{a_steps}:{int(anc_flag)}:{segments};".encode())
+            np_specs.append((tags_np, t_lat, a_steps, anc_flag, segments))
         key = hasher.hexdigest()
         if key not in self._packed_layouts:
             built = build_packed_bidirectional_layout(
@@ -234,6 +252,8 @@ class Stage0p5Core:
         t_lat = int(sample.target_latents.shape[1])
         if sample.has_audio and sample.audio_latents is not None:
             a_steps = int(sample.audio_latents.shape[-1])
+        elif sample.segments is not None:
+            a_steps = sample.segments.audio_ends[-1]
         elif t_lat == self.encoded_latents:
             a_steps = self.audio_steps
         else:
@@ -269,33 +289,35 @@ class Stage0p5Core:
         self,
         prompt: torch.Tensor,
         tags: torch.Tensor,
-        *,
-        has_anchor: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if has_anchor and self.inverse_cfg_uncond_mode == "image_only":
-            return slice_image_only_prompt(prompt, tags)
-        if self.uncond_prompt_embeds is None or self.uncond_text_token_tags is None:
-            raise ValueError(
-                "T2VA / cached_empty inverse_cfg requires preencoded uncond_prompt_embeds cache"
-            )
-        uc_prompt = self.uncond_prompt_embeds.to(device=self.device, dtype=torch.bfloat16)
-        if uc_prompt.ndim == 2:
-            uc_prompt = uc_prompt.unsqueeze(0)
-        uc_tags = self.uncond_text_token_tags.to(device=self.device, dtype=torch.long)
-        return uc_prompt, uc_tags
+        sample: PreencodedSample,
+    ) -> tuple[torch.Tensor, torch.Tensor, SegmentSpec | None]:
+        return unconditional_prompt(
+            prompt,
+            tags,
+            sample.segments,
+            image_only=sample.has_anchor and self.inverse_cfg_uncond_mode == "image_only",
+            empty_prompt=self.uncond_prompt_embeds,
+            empty_tags=self.uncond_text_token_tags,
+        )
 
-    def _uncond_condition(
+    def _training_velocity(
         self,
-        prompt: torch.Tensor,
-        tags: torch.Tensor,
+        pred: torch.Tensor,
+        uncond: torch.Tensor | None,
+        timestep: torch.Tensor,
         *,
-        num_latents: int | None = None,
-        audio_steps: int | None = None,
-        has_anchor: bool = True,
-    ) -> tuple[torch.Tensor, BidirectionalLayout]:
-        uc_prompt, uc_tags = self._uncond_tokens(prompt, tags, has_anchor=has_anchor)
-        return uc_prompt, self.layout(
-            uc_tags, num_latents=num_latents, audio_steps=audio_steps, has_anchor=has_anchor
+        scale: float,
+        dropped: bool,
+    ) -> torch.Tensor:
+        if uncond is None or dropped:
+            return pred.float()
+        return scheduled_inverse_cfg(
+            pred,
+            uncond,
+            1.0 - timestep,
+            scale=scale,
+            sigma_min=self.inverse_cfg_sigma_min,
+            schedule=self.inverse_cfg_schedule,
         )
 
     def _forward(
@@ -382,6 +404,7 @@ class Stage0p5Core:
         self._broadcast(rows, valid_2ch)
         return rows, valid_2ch
 
+    @use_packed_grid
     def forward_packed_loss(
         self,
         batch: PackedSampleBatch | Sequence[PreencodedSample],
@@ -399,8 +422,6 @@ class Stage0p5Core:
         else:
             samples = tuple(batch)
             resolved_pad = pad_to_tokens
-        if not samples:
-            raise ValueError("forward_packed_loss requires at least one sample")
         if sample_noise_seeds is not None and len(sample_noise_seeds) != len(samples):
             raise ValueError("sample_noise_seeds length must match number of packed samples")
 
@@ -426,6 +447,7 @@ class Stage0p5Core:
         tags_list: list[torch.Tensor] = []
         uc_prompts: list[torch.Tensor] = []
         uc_tags_list: list[torch.Tensor] = []
+        uc_segments: list[SegmentSpec | None] = []
         geometries: list[tuple[int, int]] = []
         anchor_flags: list[bool] = []
         video_ts: list[torch.Tensor] = []
@@ -519,9 +541,10 @@ class Stage0p5Core:
             drop_flags.append(bool(drop_flag.item()))
 
             if self.inverse_cfg_enabled:
-                uc_p, uc_t = self._uncond_tokens(prompt, tags, has_anchor=has_anchor)
+                uc_p, uc_t, uc_spec = self._uncond_tokens(prompt, tags, sample)
                 uc_prompts.append(uc_p)
                 uc_tags_list.append(uc_t)
+                uc_segments.append(uc_spec)
 
         packed_video_rows = torch.cat(video_row_parts, dim=1)
         packed_audio_rows = torch.cat(audio_noisy_parts, dim=1)
@@ -531,7 +554,7 @@ class Stage0p5Core:
         uncond_a_list: list[torch.Tensor] | None = None
         if self.inverse_cfg_enabled:
             uc_specs = [
-                (uc_tags_list[i], geometries[i][0], geometries[i][1], anchor_flags[i])
+                (uc_tags_list[i], *geometries[i], anchor_flags[i], uc_segments[i])
                 for i in range(len(samples))
             ]
             uc_active = sum(
@@ -544,7 +567,7 @@ class Stage0p5Core:
                     patch_size=self.patch_size,
                     has_anchor=has_anc,
                 )
-                for uc_t, t_lat, a_steps, has_anc in uc_specs
+                for uc_t, t_lat, a_steps, has_anc, _ in uc_specs
             )
             uc_pad = max(int(resolved_pad), uc_active) if resolved_pad is not None else None
             uc_layout = self.packed_layout(uc_specs, pad_to_length=uc_pad)
@@ -566,9 +589,9 @@ class Stage0p5Core:
         main_specs = [
             (
                 uc_tags_list[i] if (self.inverse_cfg_enabled and drop_flags[i]) else tags_list[i],
-                geometries[i][0],
-                geometries[i][1],
+                *geometries[i],
                 anchor_flags[i],
+                uc_segments[i] if drop_flags[i] else samples[i].segments,
             )
             for i in range(len(samples))
         ]
@@ -582,7 +605,7 @@ class Stage0p5Core:
                 patch_size=self.patch_size,
                 has_anchor=has_anc,
             )
-            for t, t_lat, a_steps, has_anc in main_specs
+            for t, t_lat, a_steps, has_anc, _ in main_specs
         )
         main_pad = max(int(resolved_pad), main_active) if resolved_pad is not None else None
         main_layout = self.packed_layout(main_specs, pad_to_length=main_pad)
@@ -602,31 +625,24 @@ class Stage0p5Core:
         supervised_a_losses: list[torch.Tensor] = []
 
         for i in range(len(samples)):
-            eff_v = pred_v_list[i].float()
-            if self.inverse_cfg_enabled and not drop_flags[i] and uncond_v_list is not None:
-                v_sigma = 1.0 - float(video_ts[i].item())
-                if v_sigma >= self.inverse_cfg_sigma_min:
-                    eff_v = inverse_cfg_velocity(
-                        pred_v_list[i], uncond_v_list[i], scale=self.inverse_cfg_scale
-                    )
+            eff_v = self._training_velocity(
+                pred_v_list[i],
+                uncond_v_list[i] if uncond_v_list is not None else None,
+                video_ts[i],
+                scale=self.inverse_cfg_scale,
+                dropped=drop_flags[i],
+            )
             per_sample_v_losses.append(F.mse_loss(eff_v, target_row_parts[i].float()))
             per_sample_v_tokens.append(int(target_row_parts[i].shape[1]))
 
             if self.audio_enabled and supervise_audio_flags[i] and pred_a_list is not None:
-                eff_a = pred_a_list[i].float()
-                if (
-                    self.inverse_cfg_enabled
-                    and not drop_flags[i]
-                    and uncond_a_list is not None
-                    and self.inverse_cfg_audio_scale > 1.0
-                ):
-                    a_sigma = 1.0 - float(audio_ts[i].item())
-                    if a_sigma >= self.inverse_cfg_sigma_min:
-                        eff_a = inverse_cfg_velocity(
-                            pred_a_list[i],
-                            uncond_a_list[i],
-                            scale=self.inverse_cfg_audio_scale,
-                        )
+                eff_a = self._training_velocity(
+                    pred_a_list[i],
+                    uncond_a_list[i] if uncond_a_list is not None else None,
+                    audio_ts[i],
+                    scale=self.inverse_cfg_audio_scale,
+                    dropped=drop_flags[i],
+                )
                 a_target = (audio_clean_parts[i] - audio_noise_parts[i]).float()
                 supervised_a_losses.append(
                     masked_feature_mse(
@@ -712,7 +728,13 @@ class Stage0p5Core:
         else:
             anchor = None
             self._broadcast(tags, clean, prompt)
-        layout = self.layout(tags, num_latents=t_lat, audio_steps=a_steps, has_anchor=has_anchor)
+        layout = self.layout(
+            tags,
+            num_latents=t_lat,
+            audio_steps=a_steps,
+            has_anchor=has_anchor,
+            segments=batch.segments,
+        )
 
         supervise_audio = False
         valid = None
@@ -769,8 +791,13 @@ class Stage0p5Core:
         uncond_v = None
         uncond_a = None
         if self.inverse_cfg_enabled:
-            uncond_prompt, uncond_layout = self._uncond_condition(
-                prompt, tags, num_latents=t_lat, audio_steps=a_steps, has_anchor=has_anchor
+            uncond_prompt, uc_tags, uc_segments = self._uncond_tokens(prompt, tags, batch)
+            uncond_layout = self.layout(
+                uc_tags,
+                num_latents=t_lat,
+                audio_steps=a_steps,
+                has_anchor=has_anchor,
+                segments=uc_segments,
             )
             with torch.no_grad():
                 uc_out = self._forward(
@@ -806,25 +833,13 @@ class Stage0p5Core:
         else:
             pred_v = pred
 
-        eff_v = pred_v.float()
-        eff_a = pred_a.float() if pred_a is not None else None
-        if self.inverse_cfg_enabled and not drop_text:
-            v_sigma = 1.0 - float(video_t.item())
-            if v_sigma >= self.inverse_cfg_sigma_min and uncond_v is not None:
-                eff_v = inverse_cfg_velocity(pred_v, uncond_v, scale=self.inverse_cfg_scale)
-            a_sigma = 1.0 - float(audio_t.item())
-            if (
-                supervise_audio
-                and eff_a is not None
-                and uncond_a is not None
-                and self.inverse_cfg_audio_scale > 1.0
-                and a_sigma >= self.inverse_cfg_sigma_min
-            ):
-                eff_a = inverse_cfg_velocity(pred_a, uncond_a, scale=self.inverse_cfg_audio_scale)
+        eff_v = self._training_velocity(
+            pred_v, uncond_v, video_t, scale=self.inverse_cfg_scale, dropped=drop_text
+        )
 
         video_loss = F.mse_loss(eff_v, target_rows.float())
         t2va_val = 0.0 if has_anchor else 1.0
-        if not self.audio_enabled or not supervise_audio or eff_a is None:
+        if not self.audio_enabled or not supervise_audio or pred_a is None:
             self.last_losses = {
                 "video_loss": float(video_loss.detach().item()),
                 "audio_loss": 0.0,
@@ -833,6 +848,9 @@ class Stage0p5Core:
             }
             return video_loss
 
+        eff_a = self._training_velocity(
+            pred_a, uncond_a, audio_t, scale=self.inverse_cfg_audio_scale, dropped=drop_text
+        )
         audio_target = (audio_clean - audio_noise).float()
         audio_loss = masked_feature_mse(prediction=eff_a, target=audio_target, weights=valid)
         scale = 1.0 if self.audio_loss_normalization == "sample_mean" else self.update_audio_scale
@@ -856,11 +874,19 @@ class Stage0p5Core:
     ) -> GeneratedLatents:
         """Sample bidirectional joint video/audio latents via shifted Euler integration."""
 
-        t_lat = self.encoded_latents if decode_latents is None else int(decode_latents)
-        p_frames = latent_frames_to_pixel_frames(t_lat)
-        a_steps = (
-            audio_latents_for_video(p_frames) if t_lat != self.encoded_latents else self.audio_steps
-        )
+        if batch.segments is not None:
+            t_lat = batch.segments.video_ends[-1]
+            a_steps = batch.segments.audio_ends[-1]
+            if decode_latents is not None and t_lat != int(decode_latents):
+                raise ValueError("decode_latents must match the final video segment boundary")
+        else:
+            t_lat = self.encoded_latents if decode_latents is None else int(decode_latents)
+            p_frames = latent_frames_to_pixel_frames(t_lat)
+            a_steps = (
+                audio_latents_for_video(p_frames)
+                if t_lat != self.encoded_latents
+                else self.audio_steps
+            )
 
         generator = torch.Generator(device=self.device).manual_seed(int(noise_seed))
         has_anchor = batch.has_anchor
@@ -875,7 +901,13 @@ class Stage0p5Core:
         else:
             anchor = None
             self._broadcast(tags, prompt)
-        layout = self.layout(tags, num_latents=t_lat, audio_steps=a_steps, has_anchor=has_anchor)
+        layout = self.layout(
+            tags,
+            num_latents=t_lat,
+            audio_steps=a_steps,
+            has_anchor=has_anchor,
+            segments=batch.segments,
+        )
 
         anchor_noise = (
             torch.randn(anchor.shape, generator=generator, device=self.device, dtype=torch.float32)

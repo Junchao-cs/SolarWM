@@ -6,6 +6,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 from solar.errors import ConfigurationError
@@ -206,6 +207,8 @@ def _validate_inverse_cfg(inv_cfg: Any, *, stage: str, objective: str) -> bool:
         return False
     if not isinstance(inv_cfg, Mapping):
         raise ConfigurationError("train.inverse_cfg must be a mapping")
+    if inv_cfg.get("schedule", "constant") not in ("constant", "sigma"):
+        raise ConfigurationError("train.inverse_cfg.schedule must be 'constant' or 'sigma'")
     enabled = inv_cfg.get("enabled", False)
     if not isinstance(enabled, bool):
         raise ConfigurationError("train.inverse_cfg.enabled must be a boolean")
@@ -232,7 +235,7 @@ def _validate_inverse_cfg(inv_cfg: Any, *, stage: str, objective: str) -> bool:
         raise ConfigurationError(
             "train.inverse_cfg.uncond_mode must be 'image_only' or 'cached_empty'"
         )
-    if mode == "cached_empty" or inv_cfg.get("uncond_cache_path") is not None:
+    if inv_cfg.get("uncond_cache_path") is not None:
         _nonempty_str(inv_cfg, "uncond_cache_path", "train.inverse_cfg")
     return True
 
@@ -326,6 +329,62 @@ def _validate_sequence_packing(
     )
 
 
+def validate_window_sampling(data: Mapping[str, Any], *, packing: bool) -> None:
+    """Validate the optional training resolution table and temporal sampling policy."""
+    mode = data.get("window_sampling", "rotate" if data.get("resolutions") else "prefix")
+    if mode not in ("prefix", "rotate"):
+        raise ConfigurationError("data.window_sampling must be 'prefix' or 'rotate'")
+    if mode == "rotate" or "resolutions" in data:
+        if data.get("text_encoding") != "online" or not packing:
+            raise ConfigurationError(
+                "Window rotation and data.resolutions require data.text_encoding=online "
+                "and train.sequence_packing.enabled=true"
+            )
+        long_cfg = data.get("long")
+        if isinstance(long_cfg, Mapping) and long_cfg.get("enabled"):
+            raise ConfigurationError(
+                "Use one source index per resolution instead of data.long for window sampling"
+            )
+    if "resolutions" not in data:
+        return
+    entries = data["resolutions"]
+    if not isinstance(entries, list) or not entries:
+        raise ConfigurationError("data.resolutions must be a nonempty list")
+    shapes: set[tuple[int, int]] = set()
+    for i, entry in enumerate(entries):
+        path = f"data.resolutions[{i}]"
+        if not isinstance(entry, Mapping):
+            raise ConfigurationError(f"{path} must be a mapping")
+        extra = set(entry) - {
+            "height",
+            "width",
+            "weight",
+            "train_index",
+            "shard_prefix",
+            "encoder_contract_path",
+            "max_tokens_per_rank",
+        }
+        if extra:
+            raise ConfigurationError(f"Unsupported fields at {path}: {sorted(extra)}")
+        h, w = _pos_int(entry, "height", path), _pos_int(entry, "width", path)
+        if h % 32 or w % 32:
+            raise ConfigurationError(f"{path} height and width must be multiples of 32")
+        if (h, w) in shapes:
+            raise ConfigurationError(f"Duplicate resolution at {path}")
+        shapes.add((h, w))
+        _nonempty_str(entry, "train_index", path)
+        if "weight" in entry:
+            _pos_int(entry, "weight", path)
+        if "max_tokens_per_rank" in entry and _pos_int(entry, "max_tokens_per_rank", path) < 16:
+            raise ConfigurationError(f"{path}.max_tokens_per_rank must be >= 16")
+        if "encoder_contract_path" in entry:
+            _nonempty_str(entry, "encoder_contract_path", path)
+        if "shard_prefix" in entry:
+            prefix = PurePosixPath(_nonempty_str(entry, "shard_prefix", path))
+            if prefix.is_absolute() or ".." in prefix.parts:
+                raise ConfigurationError(f"{path}.shard_prefix must be a safe relative directory")
+
+
 def _validate_speedup(speedup_cfg: Any) -> None:
     if speedup_cfg is None or isinstance(speedup_cfg, bool):
         return
@@ -406,6 +465,41 @@ def _validate_transport(transport: Mapping[str, Any]) -> None:
             _nonneg_int(transport, "warmup_shards", "data.transport")
     else:
         raise ConfigurationError("data.transport.kind must be 'local' or 's3'")
+
+
+def _global_batch_size(train: Mapping[str, Any], world_size: int, sp_size: int) -> int:
+    if world_size % sp_size:
+        raise ConfigurationError(
+            f"distributed.world_size={world_size} must be divisible by "
+            f"sequence_parallel_size={sp_size}"
+        )
+    micro = _pos_int(train, "micro_batch_size", "train")
+    accumulation = _pos_int(train, "gradient_accumulation_steps", "train")
+    return micro * accumulation * (world_size // sp_size)
+
+
+def resolve_parallel_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve recipe defaults after overrides, without changing the source mapping."""
+    distributed = _mapping(config, "distributed")
+    train = _mapping(config, "train")
+    sizes = distributed.get("sequence_parallel_size")
+    if isinstance(sizes, Mapping):
+        mode = _mapping(config, "data").get("shot_mode", "single")
+        if mode not in ("single", "multi"):
+            raise ConfigurationError("data.shot_mode must be 'single' or 'multi'")
+        if set(sizes) != {"single", "multi"}:
+            raise ConfigurationError(
+                "distributed.sequence_parallel_size must be an integer or a mapping "
+                "with single and multi keys"
+            )
+        for key in sizes:
+            _pos_int(sizes, key, "distributed.sequence_parallel_size")
+        distributed = {**distributed, "sequence_parallel_size": sizes[mode]}
+    if train.get("global_batch_size") == "auto":
+        world = _pos_int(distributed, "world_size", "distributed")
+        sp = _pos_int(distributed, "sequence_parallel_size", "distributed")
+        train = {**train, "global_batch_size": _global_batch_size(train, world, sp)}
+    return {**config, "distributed": distributed, "train": train}
 
 
 def validate_config(config: Mapping[str, Any]) -> RunContract:
@@ -529,16 +623,16 @@ def validate_config(config: Mapping[str, Any]) -> RunContract:
         )
 
     _validate_assistant_spec(model.get("training_assistant"), field_name="training_assistant")
+    config = resolve_parallel_config(config)
     distributed = _mapping(config, "distributed")
     world_size = _pos_int(distributed, "world_size", "distributed")
     sp_size = _pos_int(distributed, "sequence_parallel_size", "distributed")
-    if world_size % sp_size != 0:
-        raise ConfigurationError(
-            f"distributed.world_size={world_size} must be divisible by "
-            f"sequence_parallel_size={sp_size}"
-        )
-
     train = _mapping(config, "train")
+    expected_gbs = _global_batch_size(train, world_size, sp_size)
+    if model.get("architecture") == "minimax-h3-33b" and 56 % sp_size:
+        raise ConfigurationError(
+            f"sequence_parallel_size={sp_size} must divide the 56 MiniMax-H3 attention heads"
+        )
     _validate_speedup(train.get("speedup"))
     stage = _nonempty_str(train, "stage", "train")
     if stage not in SUPPORTED_STAGES:
@@ -577,7 +671,7 @@ def validate_config(config: Mapping[str, Any]) -> RunContract:
         raise ConfigurationError("train.forcing_mode is supported only on stage1 and stage1p5")
 
     target_latents = int(data.get("train_target_latents", encoded_latents))
-    if stage in {"stage1", "stage1p5"}:
+    if stage in {"stage1", "stage1p5"} and data.get("text_encoding") != "online":
         if target_latents % 5 != 0 or target_latents != encoded_latents - 2:
             raise ConfigurationError(
                 f"{stage} requires train_target_latents={encoded_latents - 2} divisible by 5"
@@ -605,12 +699,42 @@ def validate_config(config: Mapping[str, Any]) -> RunContract:
     t2va_prob = _finite_float(data, "t2va_prob", "data") if t2va_prob_raw is not None else 0.0
     if not (0.0 <= t2va_prob <= 1.0):
         raise ConfigurationError("data.t2va_prob must lie in [0.0, 1.0]")
-    if t2va_prob > 0.0:
-        if stage != "stage0p5":
-            raise ConfigurationError("data.t2va_prob > 0 is supported only on stage0p5")
-        if inv_enabled and not (train.get("inverse_cfg") or {}).get("uncond_cache_path"):
+    encoding = data.get("text_encoding", "preencoded")
+    shot_mode = data.get("shot_mode", "single")
+    if encoding not in ("preencoded", "online"):
+        raise ConfigurationError("data.text_encoding must be 'online' or 'preencoded'")
+    if shot_mode not in ("single", "multi"):
+        raise ConfigurationError("data.shot_mode must be 'single' or 'multi'")
+    chunking = data.get("chunking", {})
+    if not isinstance(chunking, Mapping) or chunking.get("mode", "fixed") not in (
+        "fixed",
+        "variable",
+    ):
+        raise ConfigurationError("data.chunking.mode must be 'fixed' or 'variable'")
+    durations = {
+        "duration_sec": 5.0,
+        "min_duration_sec": 10.0,
+        "max_duration_sec": 15.0,
+        **chunking,
+    }
+    for key in ("duration_sec", "min_duration_sec", "max_duration_sec"):
+        if _finite_float(durations, key, "data.chunking") <= 0:
+            raise ConfigurationError(f"data.chunking.{key} must be positive")
+    if chunking.get("mode", "fixed") == "fixed" and durations["duration_sec"] < 1 / 24:
+        raise ConfigurationError("data.chunking.duration_sec must span at least one frame")
+    if float(durations["min_duration_sec"]) > float(durations["max_duration_sec"]):
+        raise ConfigurationError("data.chunking.min_duration_sec exceeds max_duration_sec")
+    if encoding == "preencoded":
+        if shot_mode == "multi" or chunking:
+            raise ConfigurationError("Segmented training requires data.text_encoding=online")
+        inv = train.get("inverse_cfg") or {}
+        if (
+            inv_enabled
+            and (t2va_prob > 0 or str(inv.get("uncond_mode")).strip().lower() == "cached_empty")
+            and not inv.get("uncond_cache_path")
+        ):
             raise ConfigurationError(
-                "data.t2va_prob > 0 with train.inverse_cfg.enabled=true requires "
+                "Preencoded T2VA or cached_empty with inverse CFG requires "
                 "train.inverse_cfg.uncond_cache_path"
             )
     if model.get("training_assistant") is not None and inv_enabled:
@@ -649,7 +773,8 @@ def validate_config(config: Mapping[str, Any]) -> RunContract:
         _pos_int(data, "active_shard_window", "data")
 
     _nonempty_str(data, "index_root", "data")
-    _nonempty_str(data, "train_index", "data")
+    if "resolutions" not in data:
+        _nonempty_str(data, "train_index", "data")
     _nonempty_str(data, "test_index", "data")
     transport = _mapping(data, "transport", "data")
     _validate_transport(transport)
@@ -657,7 +782,6 @@ def validate_config(config: Mapping[str, Any]) -> RunContract:
     checkpoint = _mapping(config, "checkpoint")
     _pos_int(train, "max_steps", "train")
     micro_bsz = _pos_int(train, "micro_batch_size", "train")
-    _pos_int(train, "gradient_accumulation_steps", "train")
     packing_contract = _validate_sequence_packing(
         train.get("sequence_packing"),
         action=action,
@@ -665,10 +789,7 @@ def validate_config(config: Mapping[str, Any]) -> RunContract:
         sp_size=sp_size,
         micro_batch_size=micro_bsz,
     )
-    dp_size = world_size // sp_size
-    expected_gbs = (
-        int(train["micro_batch_size"]) * int(train["gradient_accumulation_steps"]) * dp_size
-    )
+    validate_window_sampling(data, packing=packing_contract is not None)
     if _pos_int(train, "global_batch_size", "train") != expected_gbs:
         raise ConfigurationError(
             f"train.global_batch_size={train['global_batch_size']} != "
@@ -766,5 +887,6 @@ __all__ = [
     "SUPPORTED_STAGES",
     "RunContract",
     "SequencePackingContract",
+    "resolve_parallel_config",
     "validate_config",
 ]

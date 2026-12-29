@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from .geometry import audio_chunk_sizes, audio_edge, frame_position_grid, temporal_position_grid
+from .geometry import audio_edge, frame_position_grid, temporal_position_grid
 from .segmented_attention import PackedDocumentPlan, SegmentPlan, SegmentRouting
 
 VIDEO_TAG = 0
@@ -19,6 +19,79 @@ AUDIO_TAG = 2
 CONDITION_ROLE = 0
 CLEAN_ROLE = 1
 NOISY_ROLE = 2
+
+
+@dataclass(frozen=True)
+class SegmentSpec:
+    """Exclusive ends in video latents and per-channel audio steps for one document.
+
+    A shared prompt has no text lengths. Otherwise each segment supplies a separate
+    prompt, in temporal order. Text lengths count both text and visual prompt tokens.
+    Offsets are measured on the original latent grids. Ends are window-relative.
+    """
+
+    video_ends: tuple[int, ...]
+    audio_ends: tuple[int, ...]
+    text_lengths: tuple[int, ...] = ()
+    has_anchor: bool = True
+    video_offset: int = 0
+    audio_offset: int = 0
+
+    def __post_init__(self) -> None:
+        count = len(self.video_ends)
+        if not count or len(self.audio_ends) != count:
+            raise ValueError("video_ends and audio_ends must have the same nonzero length")
+        if self.text_lengths and len(self.text_lengths) != count:
+            raise ValueError("text_lengths must contain one length per segment")
+        if not isinstance(self.has_anchor, bool):
+            raise ValueError("has_anchor must be a boolean")
+        for offset in (self.video_offset, self.audio_offset):
+            if type(offset) is not int or offset < 0:
+                raise ValueError("segment offsets must be nonnegative integers")
+        for name in ("video_ends", "audio_ends", "text_lengths"):
+            values = getattr(self, name)
+            if any(
+                not isinstance(x, (int, np.integer)) or isinstance(x, bool) or x < 1 for x in values
+            ):
+                raise ValueError(f"{name} must contain positive integers")
+            if name != "text_lengths" and any(a >= b for a, b in pairwise(values)):
+                raise ValueError(f"{name} must be strictly increasing")
+            object.__setattr__(self, name, tuple(int(x) for x in values))
+
+    def prefix(self, count: int) -> SegmentSpec:
+        """Keep all segments through the selected target, dropping subsequent prompts."""
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or not 1 <= count <= len(self.video_ends)
+        ):
+            raise ValueError("prefix count must lie within the segment range")
+        if count == len(self.video_ends):
+            return self
+        return self.window(0, count)
+
+    def window(self, start: int, end: int) -> SegmentSpec:
+        """Rebase an interval to zero while retaining its offsets into the source tensors."""
+        if not 0 <= start < end <= len(self.video_ends):
+            raise ValueError("invalid segment window")
+        v = self.video_ends[start - 1] if start else 0
+        a = self.audio_ends[start - 1] if start else 0
+        return SegmentSpec(
+            tuple(x - v for x in self.video_ends[start:end]),
+            tuple(x - a for x in self.audio_ends[start:end]),
+            self.text_lengths[start:end],
+            self.has_anchor,
+            self.video_offset + v,
+            self.audio_offset + a,
+        )
+
+    @property
+    def video_sizes(self) -> tuple[int, ...]:
+        return tuple(b - a for a, b in pairwise((0, *self.video_ends)))
+
+    @property
+    def audio_sizes(self) -> tuple[int, ...]:
+        return tuple(b - a for a, b in pairwise((0, *self.audio_ends)))
 
 
 def patchify_video(latents: Any, patch_size: tuple[int, int, int] = (1, 2, 2)) -> Any:
@@ -114,6 +187,7 @@ class BidirectionalLayout:
     latent_height: int
     latent_width: int
     patch_size: tuple[int, int, int]
+    text_segment_lengths: tuple[int, ...] = ()
 
     @property
     def sequence_length(self) -> int:
@@ -149,6 +223,11 @@ class BidirectionalLayout:
             "video_indices": self.video_indices,
             "audio_indices": self.audio_indices,
             "text_indices": self.text_indices,
+            **(
+                {"text_segment_lengths": self.text_segment_lengths}
+                if self.text_segment_lengths
+                else {}
+            ),
         }
 
 
@@ -162,6 +241,7 @@ def build_bidirectional_layout(
     patch_size: tuple[int, int, int] = (1, 2, 2),
     audio_channels: int = 2,
     has_anchor: bool = True,
+    segments: SegmentSpec | None = None,
 ) -> BidirectionalLayout:
     """Construct the native MM-RoPE bidirectional layout without any camera metadata."""
 
@@ -180,6 +260,16 @@ def build_bidirectional_layout(
 
     rows_per_frame = (latent_height // ph) * (latent_width // pw)
     num_text = int(tags.size)
+    text_lengths = segments.text_lengths if segments is not None else ()
+    if segments is not None:
+        if (num_latent_frames, num_audio_latents) != (
+            segments.video_ends[-1],
+            segments.audio_ends[-1],
+        ):
+            raise ValueError("segment boundaries must cover the full audio and video")
+        if text_lengths and sum(text_lengths) != num_text:
+            raise ValueError("text_lengths must match the number of prompt tokens")
+        has_anchor = segments.has_anchor
     num_cond_video = rows_per_frame if has_anchor else 0
     num_audio = num_audio_latents * audio_channels
     num_target_video = num_latent_frames * rows_per_frame
@@ -190,11 +280,26 @@ def build_bidirectional_layout(
     seq_len = target_start + num_target_video
 
     position_ids = np.zeros((seq_len, 3), dtype=np.float64)
-    position_ids[:num_text, 0] = np.arange(num_text, dtype=np.float64)
     frame_grid, width_grid = frame_position_grid(latent_height, latent_width, ph, pw)
 
-    origin = float(num_text)
-    temporal = temporal_position_grid(num_latent_frames, origin)
+    # Later prompts end immediately before their own audio. Appending a prompt
+    # must not shift any previous media or text positions.
+    origin = float(text_lengths[0] if text_lengths else num_text)
+    if segments is not None and text_lengths:
+        offset = 0
+        for length, start in zip(text_lengths, (0, *segments.audio_ends[:-1]), strict=True):
+            position_ids[offset : offset + length, 0] = origin + start + np.arange(-length, 0)
+            offset += length
+    else:
+        position_ids[:num_text, 0] = np.arange(num_text, dtype=np.float64)
+    # Noninitial windows can start mid-cycle in the native 1,4,4,4,4
+    # video grid. Preserve their original phase relative to the 40 Hz audio.
+    if segments is not None and segments.video_offset:
+        offset = segments.video_offset
+        temporal = temporal_position_grid(num_latent_frames + offset)[offset:]
+        temporal += origin - segments.audio_offset
+    else:
+        temporal = temporal_position_grid(num_latent_frames, origin)
 
     if has_anchor:
         anchor_slice = slice(cond_start, cond_start + rows_per_frame)
@@ -242,6 +347,7 @@ def build_bidirectional_layout(
         latent_height=latent_height,
         latent_width=latent_width,
         patch_size=patch_size,
+        text_segment_lengths=text_lengths,
     )
 
 
@@ -382,7 +488,11 @@ class PackedBidirectionalLayout:
 
 
 def build_packed_bidirectional_layout(
-    samples: Sequence[tuple[Any, int, int] | tuple[Any, int, int, bool]],
+    samples: Sequence[
+        tuple[Any, int, int]
+        | tuple[Any, int, int, bool]
+        | tuple[Any, int, int, bool, SegmentSpec | None]
+    ],
     latent_height: int,
     latent_width: int,
     *,
@@ -394,7 +504,7 @@ def build_packed_bidirectional_layout(
     """Pack multiple variable-length Stage 0.5 samples with isolated 3D MM-RoPE and attention.
 
     Each item in ``samples`` is ``(text_token_tags, num_latent_frames, num_audio_latents)``
-    or ``(text_token_tags, num_latent_frames, num_audio_latents, sample_has_anchor)``.
+    optionally followed by ``sample_has_anchor`` and a ``SegmentSpec``.
     """
 
     if not samples:
@@ -402,14 +512,17 @@ def build_packed_bidirectional_layout(
 
     sub_layouts: list[BidirectionalLayout] = []
     for item in samples:
-        if len(item) == 4:
+        segments = None
+        if len(item) == 5:
+            tags, num_latents, num_audio, sample_has_anchor, segments = item
+        elif len(item) == 4:
             tags, num_latents, num_audio, sample_has_anchor = item
         elif len(item) == 3:
             tags, num_latents, num_audio = item
             sample_has_anchor = has_anchor
         else:
             raise ValueError(
-                f"packed bidirectional sample spec must be 3- or 4-tuple, got {len(item)}"
+                f"packed bidirectional sample spec must have 3 to 5 entries, got {len(item)}"
             )
         sub_layouts.append(
             build_bidirectional_layout(
@@ -421,6 +534,7 @@ def build_packed_bidirectional_layout(
                 patch_size=patch_size,
                 audio_channels=audio_channels,
                 has_anchor=bool(sample_has_anchor),
+                segments=segments,
             )
         )
 
@@ -455,7 +569,7 @@ def build_packed_bidirectional_layout(
         audio_parts.append(a_idx)
         noisy_parts.append(n_idx)
         video_parts.append(v_idx)
-        text_seg_lens.append(int(t_idx.size))
+        text_seg_lens.extend(sub.text_segment_lengths or (int(t_idx.size),))
 
         v_start = video_out_offset + sub.num_condition_video_rows
         target_v_slices.append(slice(v_start, v_start + sub.num_noisy_video_rows))
@@ -573,8 +687,9 @@ def build_causal_attention_plan(
 ) -> SegmentPlan:
     """Build blockwise causal visibility plan across CONDITION, CLEAN, and NOISY AV chunks.
 
-    - CONDITION tokens attend to CONDITION tokens.
-    - CLEAN chunk ``c`` attends to CONDITION and CLEAN chunks ``0..c``.
+    - CONDITION tokens read only shared or non-future conditions. Text never reads
+      media, so a noisy query cannot recover its clean target through a prompt.
+    - CLEAN chunk ``c`` attends to visible conditions and CLEAN chunks ``0..c``.
     - NOISY chunk ``c`` attends to CONDITION, strictly earlier CLEAN chunks within
       ``max_prior_clean_chunks`` (e.g. 8 for W9 full-window or 5 for W6 sliding window),
       and its own NOISY chunk ``c``.
@@ -602,6 +717,8 @@ def build_causal_attention_plan(
         cand_spans: list[tuple[int, int]] = []
         for a, b in runs:
             k_role, k_chunk = int(roles[a]), int(chunks[a])
+            if k_role == CONDITION_ROLE and k_chunk > chunk:
+                continue
             if use_routing and k_role == CLEAN_ROLE and 0 <= k_chunk < chunk:
                 cand_spans.append((a, b))
                 continue
@@ -651,7 +768,7 @@ def build_block_lower_triangular_plan(
     """Build single-stream block lower-triangular visibility across CONDITION and AV chunks.
 
     Used by Stage 1 / 1.5 ``single_chunk_tf`` and ``upgraded_df``:
-    - CONDITION tokens attend to CONDITION tokens.
+    - CONDITION tokens read only shared or non-future conditions.
     - Chunk ``c`` (whether clean prefix or noisy suffix) attends bidirectionally within
       chunk ``c`` and causally to CONDITION plus up to ``max_prior_chunks`` earlier chunks
       ``max(0, c - max_prior_chunks) .. c`` (or top-k routed prior chunks when enabled).
@@ -678,6 +795,8 @@ def build_block_lower_triangular_plan(
         cand_spans: list[tuple[int, int]] = []
         for a, b in runs:
             k_role, k_chunk = int(roles[a]), int(chunks[a])
+            if k_role == CONDITION_ROLE and k_chunk > chunk:
+                continue
             if use_routing and k_role in (CLEAN_ROLE, NOISY_ROLE) and 0 <= k_chunk < chunk:
                 cand_spans.append((a, b))
                 continue
@@ -730,6 +849,7 @@ class CausalJointLayout:
     clean_video_rows: int
     clean_audio_rows: int
     noisy_audio_steps: int
+    text_segment_lengths: tuple[int, ...] = ()
 
     def to(self, device: Any) -> CausalJointLayout:
         import torch
@@ -750,6 +870,11 @@ class CausalJointLayout:
             "video_indices": self.video_indices,
             "audio_indices": self.audio_indices,
             "text_indices": self.text_indices,
+            **(
+                {"text_segment_lengths": self.text_segment_lengths}
+                if self.text_segment_lengths
+                else {}
+            ),
         }
 
     def times(
@@ -824,6 +949,7 @@ def build_causal_joint_layout(
     compact_clean_history: bool = False,
     history_routing_top_k: int | None = None,
     patch_size: tuple[int, int, int] = (1, 2, 2),
+    segments: SegmentSpec | None = None,
 ) -> CausalJointLayout:
     """Build causal chunkwise joint AV layout for parallel TF, single-chunk TF, DF, or rollout."""
 
@@ -835,21 +961,30 @@ def build_causal_joint_layout(
         or not (0 <= video_sink_latents <= 5)
     ):
         raise ValueError(f"video_sink_latents must lie in [0, 5], got {video_sink_latents!r}")
-    max_chunks = max(10, chunks)
-    frames, steps = 5 * chunks, audio_edge(chunks)
+    if segments is None:
+        segments = SegmentSpec(
+            tuple(5 * k for k in range(1, chunks + 1)),
+            tuple(audio_edge(k) for k in range(1, chunks + 1)),
+        )
+    else:
+        segments = segments.prefix(chunks)
+    video_edges = (0, *segments.video_ends)
+    audio_edges = (0, *segments.audio_ends)
+    frames, steps = video_edges[-1], audio_edges[-1]
     base = build_bidirectional_layout(
         tags,
-        5 * max_chunks,
+        frames,
         height,
         width,
-        audio_edge(max_chunks),
+        steps,
         patch_size=patch_size,
+        segments=segments,
     )
     rp = base.rows_per_video_frame
-    target = base.noisy_video_indices[: frames * rp]
-    native_audio = base.audio_indices.reshape(2, audio_edge(max_chunks))[:, :steps]
-    vchunks = np.repeat(np.arange(chunks, dtype=np.int64), 5 * rp)
-    achunks = np.repeat(np.arange(chunks, dtype=np.int64), audio_chunk_sizes(chunks))
+    target = base.noisy_video_indices
+    native_audio = base.audio_indices.reshape(2, steps)
+    vchunks = np.repeat(np.arange(chunks, dtype=np.int64), np.asarray(segments.video_sizes) * rp)
+    achunks = np.repeat(np.arange(chunks, dtype=np.int64), segments.audio_sizes)
     rolling_compact = bool(
         compact_clean_history
         and current_only
@@ -864,8 +999,8 @@ def build_causal_joint_layout(
             raise ValueError(
                 f"num_clean_chunks must lie in [0, {chunks - 1}], got {num_clean_chunks!r}"
             )
-        cframes = 5 * clean_c
-        csteps = audio_edge(clean_c)
+        cframes = video_edges[clean_c]
+        csteps = audio_edges[clean_c]
         nframes = frames - cframes
         nsteps = steps - csteps
         clean_v_part = target[: cframes * rp]
@@ -877,9 +1012,9 @@ def build_causal_joint_layout(
         noisy_v_chunks_slice = slice(cframes * rp, frames * rp)
         noisy_a_chunks_slice = slice(csteps, steps)
     else:
-        cframes = frames - 5 if current_only else frames
-        csteps = audio_edge(chunks - 1) if current_only else steps
-        nframes = 5 if current_only else frames
+        cframes = video_edges[-2] if current_only else frames
+        csteps = audio_edges[-2] if current_only else steps
+        nframes = frames - cframes if current_only else frames
         nsteps = steps - csteps if current_only else steps
         noisy_v_part = target[-nframes * rp :]
         noisy_a_part = native_audio[:, -nsteps:].reshape(-1)
@@ -887,12 +1022,14 @@ def build_causal_joint_layout(
         noisy_a_chunks_slice = slice(-nsteps, None)
         if rolling_compact:
             first = chunks - (max_prior_clean_chunks + 1)
+            sink = min(video_sink_latents, video_edges[1])
+            keep_start = video_edges[first] * rp
             vkeep = (
-                np.r_[0 : video_sink_latents * rp, 5 * first * rp : cframes * rp]
-                if video_sink_latents > 0
-                else slice(5 * first * rp, cframes * rp)
+                np.r_[0 : sink * rp, keep_start : cframes * rp]
+                if sink > 0
+                else slice(keep_start, cframes * rp)
             )
-            akeep = slice(audio_edge(first), csteps)
+            akeep = slice(audio_edges[first], csteps)
             clean_v_part = target[vkeep]
             clean_a_part = native_audio[:, akeep].reshape(-1)
             clean_v_chunks = vchunks[vkeep]
@@ -928,7 +1065,15 @@ def build_causal_joint_layout(
             ids[rows] = chunk_ids
 
     video = np.concatenate((ix[1], ix[2], ix[4]))
-    ordered = [np.flatnonzero(roles == CONDITION_ROLE)]
+    if segments.text_lengths:
+        # Keep each document's prompts in their own read-only stream. The anchor
+        # belongs with the first prompt, so every query sees a contiguous prefix.
+        ids[ix[0]] = np.repeat(np.arange(chunks), segments.text_lengths)
+        ids[ix[1]] = 0
+        first_len = segments.text_lengths[0]
+        ordered = [ix[0][:first_len], ix[1], ix[0][first_len:]]
+    else:
+        ordered = [ix[0], ix[1]]
     for role in (CLEAN_ROLE, NOISY_ROLE):
         ordered.extend(
             np.flatnonzero((roles == role) & (ids == k))
@@ -971,6 +1116,7 @@ def build_causal_joint_layout(
         clean_video_rows=len(ix[2]),
         clean_audio_rows=len(ix[3]),
         noisy_audio_steps=nsteps,
+        text_segment_lengths=segments.text_lengths,
     )
 
 
@@ -983,8 +1129,9 @@ def estimate_causal_tokens(
     forcing_mode: str = "upgraded_df",
     sampled_chunk: int | None = None,
     patch_size: tuple[int, int, int] = (1, 2, 2),
+    segments: SegmentSpec | None = None,
 ) -> int:
-    """Return the exact Stage 1 causal sequence token count for one sample."""
+    """Count the active Stage 1 tokens, including only the selected prompt prefix."""
 
     pt, ph, pw = patch_size
     if pt != 1 or latent_height % ph != 0 or latent_width % pw != 0:
@@ -994,20 +1141,25 @@ def estimate_causal_tokens(
     if num_text_tokens < 1 or total_chunks < 1:
         raise ValueError("num_text_tokens and total_chunks must be >= 1")
     rp = (latent_height // ph) * (latent_width // pw)
-    cond = int(num_text_tokens) + rp
     mode = str(forcing_mode).strip().lower()
-    if mode == "parallel_tf":
-        return cond + 2 * (5 * int(total_chunks) * rp + 2 * audio_edge(int(total_chunks)))
-    if mode == "upgraded_df":
-        return cond + 5 * int(total_chunks) * rp + 2 * audio_edge(int(total_chunks))
-    if mode == "single_chunk_tf":
-        active = int(total_chunks) if sampled_chunk is None else (int(sampled_chunk) + 1)
+    if mode not in {"upgraded_df", "parallel_tf", "single_chunk_tf"}:
+        raise ValueError(f"unsupported forcing_mode {forcing_mode!r}")
+    active = int(total_chunks)
+    if mode == "single_chunk_tf" and sampled_chunk is not None:
+        active = int(sampled_chunk) + 1
         if not (1 <= active <= int(total_chunks)):
             raise ValueError(
                 f"sampled_chunk={sampled_chunk} out of range for total_chunks={total_chunks}"
             )
-        return cond + 5 * active * rp + 2 * audio_edge(active)
-    raise ValueError(f"unsupported forcing_mode {forcing_mode!r}")
+    if segments is None:
+        cond = int(num_text_tokens) + rp
+        media = 5 * active * rp + 2 * audio_edge(active)
+    else:
+        prefix = segments.prefix(active)
+        text = sum(prefix.text_lengths) if prefix.text_lengths else int(num_text_tokens)
+        cond = text + (rp if prefix.has_anchor else 0)
+        media = prefix.video_ends[-1] * rp + 2 * prefix.audio_ends[-1]
+    return cond + (2 if mode == "parallel_tf" else 1) * media
 
 
 @dataclass(frozen=True)
@@ -1133,7 +1285,9 @@ class PackedCausalJointLayout:
 
 
 def build_packed_causal_joint_layout(
-    samples: Sequence[tuple[Any, int, int | None]],
+    samples: Sequence[
+        tuple[Any, int, int | None] | tuple[Any, int, int | None, SegmentSpec | None]
+    ],
     *,
     forcing_mode: str = "upgraded_df",
     height: int = 48,
@@ -1145,7 +1299,8 @@ def build_packed_causal_joint_layout(
 ) -> PackedCausalJointLayout:
     """Pack multiple variable-length Stage 1 causal documents into one sequence.
 
-    Each entry in ``samples`` is ``(tags, total_chunks, split_or_target_chunk)``:
+    Each entry in ``samples`` is ``(tags, total_chunks, split_or_target_chunk)``
+    optionally followed by a ``SegmentSpec``. The tags must cover the active prefix.
     - ``parallel_tf``: ``split_or_target_chunk`` is ignored (all ``total_chunks`` duplicated).
     - ``single_chunk_tf``: ``split_or_target_chunk`` is target noisy chunk ``k`` in ``0..C-1``
       (truncates document to ``k + 1`` chunks with ``k`` clean and ``1`` noisy).
@@ -1160,7 +1315,12 @@ def build_packed_causal_joint_layout(
 
     sub_layouts: list[CausalJointLayout] = []
     noisy_v_frames: list[int] = []
-    for tags, total_chunks, split_idx in samples:
+    for item in samples:
+        if len(item) == 4:
+            tags, total_chunks, split_idx, segments = item
+        else:
+            tags, total_chunks, split_idx = item
+            segments = None
         c_tot = int(total_chunks)
         if mode == "parallel_tf":
             sub = build_causal_joint_layout(
@@ -1173,12 +1333,14 @@ def build_packed_causal_joint_layout(
                 max_prior_clean_chunks=max_prior_clean_chunks,
                 history_routing_top_k=history_routing_top_k,
                 patch_size=patch_size,
+                segments=segments,
             )
-            noisy_v_frames.append(5 * c_tot)
         elif mode == "single_chunk_tf":
             if split_idx is None:
                 raise ValueError("single_chunk_tf requires target chunk index k")
             k = int(split_idx)
+            if not 0 <= k < c_tot:
+                raise ValueError(f"target chunk {k} out of range for total_chunks={c_tot}")
             sub = build_causal_joint_layout(
                 tags,
                 chunks=k + 1,
@@ -1189,8 +1351,8 @@ def build_packed_causal_joint_layout(
                 max_prior_clean_chunks=max_prior_clean_chunks,
                 history_routing_top_k=history_routing_top_k,
                 patch_size=patch_size,
+                segments=segments,
             )
-            noisy_v_frames.append(5)
         elif mode == "upgraded_df":
             if split_idx is None:
                 raise ValueError("upgraded_df requires first noisy chunk index s")
@@ -1205,10 +1367,13 @@ def build_packed_causal_joint_layout(
                 max_prior_clean_chunks=max_prior_clean_chunks,
                 history_routing_top_k=history_routing_top_k,
                 patch_size=patch_size,
+                segments=segments,
             )
-            noisy_v_frames.append(5 * (c_tot - s))
         else:
             raise ValueError(f"unsupported forcing_mode {forcing_mode!r}")
+        noisy_v_frames.append(
+            (len(sub.video_indices) - sub.condition_video_rows - sub.clean_video_rows) // rp
+        )
         sub_layouts.append(sub)
 
     doc_spans: list[tuple[int, int]] = []
@@ -1242,7 +1407,7 @@ def build_packed_causal_joint_layout(
         video_parts.append(v_idx)
         audio_parts.append(a_idx)
         text_parts.append(t_idx)
-        text_seg_lens.append(int(t_idx.size))
+        text_seg_lens.extend(sub.text_segment_lengths or (int(t_idx.size),))
 
         cond_v_parts.append(v_idx[: sub.condition_video_rows])
         nv_start_local = sub.condition_video_rows + sub.clean_video_rows
@@ -1344,6 +1509,7 @@ __all__ = [
     "CausalJointLayout",
     "PackedBidirectionalLayout",
     "PackedCausalJointLayout",
+    "SegmentSpec",
     "build_bidirectional_layout",
     "build_block_lower_triangular_plan",
     "build_causal_attention_plan",

@@ -6,13 +6,16 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from solar.backends.solar_video.modeling.geometry import (
     audio_latents_for_video,
     latent_frames_to_pixel_frames,
 )
 from solar.errors import DataContractError
+
+if TYPE_CHECKING:
+    from solar.backends.solar_video.modeling.layout import SegmentSpec
 
 
 @dataclass(frozen=True)
@@ -34,10 +37,24 @@ class PreencodedSample:
     i2va_embeds: Any | None = None
     i2va_tags: Any | None = None
     i2va_anchor_latents: Any | None = None
+    segments: SegmentSpec | None = None
 
     @property
     def has_anchor(self) -> bool:
         return self.cond_mode != "t2va" and self.anchor_latents is not None
+
+    def causal_segments(self, chunks: int) -> SegmentSpec | None:
+        """Legacy prompts use five-latent blocks, including when the anchor is absent."""
+        if self.segments is not None or self.has_anchor:
+            return self.segments
+        from solar.backends.solar_video.modeling.geometry import audio_edge
+        from solar.backends.solar_video.modeling.layout import SegmentSpec
+
+        return SegmentSpec(
+            tuple(range(5, 5 * chunks + 1, 5)),
+            tuple(audio_edge(i + 1) for i in range(chunks)),
+            has_anchor=False,
+        )
 
     def as_cond_mode(self, mode: str) -> PreencodedSample:
         """Return a view of this sample active in ``'i2va'`` or ``'t2va'`` conditioning mode."""
@@ -51,6 +68,10 @@ class PreencodedSample:
         ):
             return self
 
+        if self.segments is not None:
+            raise DataContractError(
+                "Re-read the source with the requested online conditioning mode"
+            )
         orig_i2_emb = (
             self.i2va_embeds
             if self.i2va_embeds is not None
@@ -136,6 +157,8 @@ def sample_latent_frames(sample: PreencodedSample, *, default: int = 47) -> int:
 def sample_audio_steps(sample: PreencodedSample, *, default_latents: int = 47) -> int:
     """Return per-channel AudioVAE step count ``A`` aligned with ``sample``."""
 
+    if sample.segments is not None:
+        return sample.segments.audio_ends[-1]
     if sample.audio_latents is not None:
         return int(sample.audio_latents.shape[-1])
     t_lat = sample_latent_frames(sample, default=default_latents)
@@ -221,6 +244,7 @@ def parse_sample_tensors(
     min_encoded_latents: int = 2,
     max_encoded_latents: int | None = None,
     cond_mode: str = "i2va",
+    segments: SegmentSpec | None = None,
 ) -> PreencodedSample:
     """Validate and materialize a :class:`PreencodedSample` from shard tensors.
 
@@ -396,8 +420,23 @@ def parse_sample_tensors(
         else:
             audio_valid = torch.ones((expected_audio_steps,), dtype=torch.float32)
 
+    if segments is not None and target is not None:
+        # Validate the complete codec record above. Interior windows need not
+        # end on a full 5n+2 VisualVAE cycle or contain its initial padding.
+        v0, a0 = segments.video_offset, segments.audio_offset
+        v1 = v0 + segments.video_ends[-1]
+        a1 = a0 + segments.audio_ends[-1]
+        if v1 > target.shape[1] or a1 > expected_audio_steps:
+            raise DataContractError(f"sample {sample_id!r} window exceeds source bounds")
+        if v0 or v1 < target.shape[1]:
+            target = target[:, v0:v1].clone(memory_format=torch.contiguous_format)
+        if audio_latents is not None and (a0 or a1 < expected_audio_steps):
+            audio_latents = audio_latents[..., a0:a1].clone(memory_format=torch.contiguous_format)
+            audio_valid = audio_valid[a0:a1].clone()
+
     return PreencodedSample(
         sample_id=str(sample_id),
+        segments=segments,
         prompt_embeds=active_prompt,
         text_token_tags=active_tags,
         anchor_latents=active_anchor,

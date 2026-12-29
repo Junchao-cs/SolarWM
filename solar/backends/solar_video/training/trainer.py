@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
@@ -12,7 +12,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from solar.backends.solar_video.config import validate_config
+from solar.backends.solar_video.config import resolve_parallel_config, validate_config
 from solar.backends.solar_video.data.packing import PackedSampleBatch
 from solar.backends.solar_video.data.prefetch import resolve_auxiliary_file
 from solar.backends.solar_video.data.stream import PreencodedStream, build_training_stream
@@ -51,6 +51,7 @@ from .checkpoint import (
     save_checkpoint,
 )
 from .ema import ShardedEMA
+from .geometry import packed_grid
 from .objectives import supervised_mean_scale
 from .optim import build_optimizer_and_scheduler
 from .stage0p5 import Stage0p5Core
@@ -164,6 +165,7 @@ def _build_stage_core(
             inverse_cfg_audio_scale=(
                 float(inv_cfg["audio_scale"]) if "audio_scale" in inv_cfg else None
             ),
+            inverse_cfg_schedule=str(inv_cfg.get("schedule", "constant")),
             inverse_cfg_sigma_min=float(inv_cfg.get("sigma_min", 0.15)),
             inverse_cfg_drop_text_prob=float(inv_cfg.get("drop_text_prob", 0.0)),
             inverse_cfg_uncond_mode=str(inv_cfg.get("uncond_mode", "image_only")),
@@ -216,6 +218,7 @@ def _run_validation_latents(
     output_dir: Path,
     step: int,
     rank: int,
+    text_encoder: Any = None,
 ) -> dict[str, Any]:
     """Run deterministic latent-space validation across `live` and `ema` passes."""
 
@@ -225,16 +228,28 @@ def _run_validation_latents(
     stream = PreencodedStream(
         data_cfg,
         split="test",
+        text_encoder=text_encoder,
         dp_rank=0,
         dp_world_size=1,
         allow_condition_only=True,
         default_min_encoded_latents=(7 if stage_name in {"stage1", "stage1p5"} else 2),
     )
-    samples = stream.fixed_samples(
-        min(int(val_cfg["sample_count"]), len(stream.rows)),
-        seed=int(val_cfg.get("selection_seed", 42)),
-    )
-    stream.close()
+    probability = float(data_cfg.get("t2va_prob", 0))
+    modes = ["i2va"] if probability < 1 else []
+    if probability > 0 and (text_encoder is not None or not modes):
+        modes.append("t2va")
+    try:
+        samples = [
+            sample
+            for mode in modes
+            for sample in stream.fixed_samples(
+                min(int(val_cfg["sample_count"]), len(stream.rows)),
+                seed=int(val_cfg.get("selection_seed", 42)),
+                cond_mode=mode,
+            )
+        ]
+    finally:
+        stream.close()
 
     default_decode_latents = int(
         val_cfg.get("decode_latents", val_cfg.get("latent_frames", data_cfg["encoded_latents"]))
@@ -251,6 +266,7 @@ def _run_validation_latents(
                 continue
             ctx = ema.apply_shadow() if (pass_name == "ema" and ema is not None) else nullcontext()
             norms: list[float] = []
+            by_mode: dict[str, list[float]] = {mode: [] for mode in modes}
             with ctx:
                 for idx, sample in enumerate(samples):
                     sample_decode = (
@@ -258,14 +274,21 @@ def _run_validation_latents(
                         if (match_sample_latents and sample.target_latents is not None)
                         else default_decode_latents
                     )
+                    if sample.segments is not None:
+                        sample_decode = sample.segments.video_ends[-1]
                     gen = core.generate(
                         sample,
-                        noise_seed=noise_seed + idx,
+                        noise_seed=noise_seed + idx % (len(samples) // len(modes)),
                         num_inference_steps=nfe,
                         decode_latents=sample_decode,
                     )
                     norms.append(float(gen.video.float().pow(2).mean().sqrt().item()))
+                    by_mode[sample.cond_mode].append(norms[-1])
             summary["passes"][pass_name] = {
+                "by_mode": {
+                    mode: {"samples": len(vals), "mean_video_rms": sum(vals) / max(len(vals), 1)}
+                    for mode, vals in by_mode.items()
+                },
                 "samples": len(norms),
                 "mean_video_rms": sum(norms) / max(len(norms), 1),
             }
@@ -279,13 +302,46 @@ def _run_validation_latents(
     return summary
 
 
+def _sample_metrics(
+    *,
+    t2va_count: float,
+    total_samples: int,
+    resolutions: Sequence[Mapping[str, Any]],
+    packs: Sequence[PackedSampleBatch],
+    device: Any,
+) -> dict[str, float]:
+    """Reduce a fixed set of counters even if DP ranks see different resolutions."""
+    from solar.backends.solar_video.modeling.geometry import DEFAULT_GEOMETRY
+
+    stride = DEFAULT_GEOMETRY.vae_spatial_compression
+    per_size = {(r["height"], r["width"]): 0 for r in resolutions}
+    if per_size:
+        for pack in packs:
+            h, w = packed_grid(pack.samples)
+            per_size[h * stride, w * stride] += pack.num_samples
+
+    counts = torch.tensor(
+        [t2va_count, total_samples, *per_size.values()], device=device, dtype=torch.float32
+    )
+    if dist.is_available() and dist.is_initialized():
+        dist.all_reduce(counts)
+    metrics = {"t2va_ratio": float((counts[0] / counts[1].clamp_min(1)).item())}
+    by_size = counts[2:].tolist() if per_size else ()
+    # Sequence-parallel peers count the same samples, unlike data replicas.
+    for (height, width), count in zip(per_size, by_size, strict=True):
+        metrics[f"global_samples_{width}x{height}"] = count / get_sp_size()
+    return metrics
+
+
 def run_training(
     config: Mapping[str, Any],
     *,
     model_builder: Callable[[Mapping[str, Any]], Any] | None = None,
+    text_encoder: Any = None,
 ) -> dict[str, Any]:
     """Execute staged solar_video training from ``config`` and return final run metrics."""
 
+    config = resolve_parallel_config(config)
     contract = validate_config(config)
     if contract.action != "train":
         raise ValueError(f"run_training requires action='train', got {contract.action!r}")
@@ -298,7 +354,8 @@ def run_training(
             f"distributed.world_size={config['distributed']['world_size']}"
         )
     seed = int(config["data"].get("seed", 42))
-    torch.manual_seed(seed + get_dp_rank())
+    # Replicated LoRA parameters must start from identical values on all DP ranks.
+    torch.manual_seed(seed)
 
     output_dir = Path(str(config["runtime"]["output_dir"]))
     if rank == 0:
@@ -324,9 +381,14 @@ def run_training(
     )
     inv_cfg = train_cfg.get("inverse_cfg") or {}
     uncond_cache = None
-    if inv_cfg.get("enabled") and (
-        str(inv_cfg.get("uncond_mode", "")).lower() == "cached_empty"
-        or bool(inv_cfg.get("uncond_cache_path"))
+    online = data_cfg.get("text_encoding", "preencoded") == "online"
+    if (
+        not online
+        and inv_cfg.get("enabled")
+        and (
+            str(inv_cfg.get("uncond_mode", "")).lower() == "cached_empty"
+            or bool(inv_cfg.get("uncond_cache_path"))
+        )
     ):
         uc_path = resolve_auxiliary_file(data_cfg, inv_cfg["uncond_cache_path"])
         assert uc_path is not None
@@ -376,10 +438,20 @@ def run_training(
 
     patch_raw = config["model"].get("patch_size", (1, 2, 2))
     patch_size = (int(patch_raw[0]), int(patch_raw[1]), int(patch_raw[2]))
+    if online:
+        if text_encoder is None:
+            from solar.backends.solar_video.data.online import OnlineTextEncoder
+
+            text_encoder = OnlineTextEncoder.from_config(config["model"], device)
+        if inv_cfg.get("enabled"):
+            uncond_cache = text_encoder.empty_prompt()
+
+    torch.manual_seed(seed + get_dp_rank())
     stream = build_training_stream(
         data_cfg,
         dp_rank=get_dp_rank(),
         dp_world_size=get_dp_world_size(),
+        text_encoder=text_encoder,
         packing_cfg=train_cfg.get("sequence_packing"),
         sp_size=contract.sequence_parallel_size,
         patch_size=patch_size,
@@ -432,6 +504,7 @@ def run_training(
         data_wait_s = max(time.monotonic() - t_data0, stream.consume_wait_time())
         t_comp0 = time.monotonic()
         extra_metrics: dict[str, float]
+        packed_batches: list[PackedSampleBatch] = []
         if batches and isinstance(batches[0], PackedSampleBatch):
             packed_batches = [b for b in batches if isinstance(b, PackedSampleBatch)]
             total_samples = sum(b.num_samples for b in packed_batches)
@@ -484,11 +557,6 @@ def run_training(
                 "video_loss": acc_video,
                 "audio_loss": acc_audio,
                 "has_audio": audio_count / float(max(total_samples, 1)),
-                **(
-                    {"t2va_ratio": t2va_count / float(max(total_samples, 1))}
-                    if contract.stage == "stage0p5"
-                    else {}
-                ),
                 "packed_samples": float(total_samples),
                 "packed_active_tokens": float(acc_active),
                 "packed_padded_tokens": float(acc_padded),
@@ -513,8 +581,16 @@ def run_training(
                 scaled.backward()
                 step_loss += float(loss.detach().item()) / float(total_sub)
             extra_metrics = dict(core.last_losses)
-            if contract.stage == "stage0p5":
-                extra_metrics["t2va_ratio"] = t2va_count / float(max(total_sub, 1))
+            total_samples = total_sub
+        extra_metrics.update(
+            _sample_metrics(
+                t2va_count=t2va_count,
+                total_samples=total_samples,
+                resolutions=data_cfg.get("resolutions") or (),
+                packs=packed_batches,
+                device=device,
+            )
+        )
         sync_lora_gradients(student_lora.parameters)
         is_finite, grad_norm = finite_clip_norm(student_lora.parameters, grad_clip)
         if is_finite:
@@ -576,6 +652,7 @@ def run_training(
                 output_dir=output_dir,
                 step=step,
                 rank=rank,
+                text_encoder=text_encoder,
             )
 
         should_save = (

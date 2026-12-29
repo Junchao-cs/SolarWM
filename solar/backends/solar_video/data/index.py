@@ -25,6 +25,9 @@ class IndexRow:
     encoded_latents: int | None = None
     audio_steps: int | None = None
     prompt_tokens: int | None = None
+    source_group: str | None = None
+    # Assigned when combining indexes. A standalone index is resolution-agnostic.
+    resolution: int = 0
 
 
 def resolve_index_path(index_root: str | Path, index_name: str | Path) -> Path:
@@ -80,6 +83,10 @@ def read_index(path: str | Path) -> list[IndexRow]:
                     encoded_latents=enc_lat,
                     audio_steps=aud_steps,
                     prompt_tokens=prm_toks,
+                    source_group=str(
+                        item.get("source_group") or item.get("source_id") or ""
+                    ).strip()
+                    or None,
                 )
             )
     if not rows:
@@ -100,6 +107,8 @@ def write_index(path: str | Path, rows: Sequence[IndexRow]) -> None:
                 "has_audio": row.has_audio,
                 "domain": row.domain,
             }
+            if row.source_group is not None:
+                payload["source_group"] = row.source_group
             if row.encoded_latents is not None:
                 payload["encoded_latents"] = int(row.encoded_latents)
             if row.audio_steps is not None:

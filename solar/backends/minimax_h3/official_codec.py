@@ -308,6 +308,17 @@ class OfficialH3Codec(H3Codec):
             _pixels(sample.frames, device=self.device), seed=H3_VIDEO_VAE_SEED
         )[0]
 
+    def encode_rgb_anchor(self, frame: Any, *, seed: int = H3_VIDEO_VAE_SEED) -> Any:
+        """Independently encode one uint8 RGB frame on a variable-size canvas."""
+        import torch
+
+        frame = torch.as_tensor(frame)
+        if frame.ndim != 3 or frame.shape[-1] != 3 or frame.dtype != torch.uint8:
+            raise DataContractError("Expected a single HWC uint8 RGB frame")
+        pixels = frame.permute(2, 0, 1)[None, :, None].to(self.device)
+        with torch.inference_mode():
+            return self._video_latents(pixels, seed=seed)[0]
+
     def encode_visual_anchor(self, sample: H3RawSample) -> Any:
         validate_raw_sample(sample)
         pixels = _pixels(sample.frames, device=self.device)[:, :, :1]

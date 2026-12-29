@@ -128,3 +128,86 @@ def test_renamed_config_uses_backend_and_launch_manifest(tmp_path: Path, monkeyp
         "solar_video:"
     )
     assert json.loads((out / "run-result.json").read_text())["status"] == "complete"
+
+
+@pytest.mark.parametrize("path", sorted(H3_RECIPES.glob("*.yaml")), ids=lambda p: p.stem)
+def test_recipe_parallelism_follows_shot_mode(path: Path) -> None:
+    from solar.backends.solar_video.config import validate_config
+
+    single_sp = int(path.stem.rsplit("-sp", 1)[1])
+    single = load_config(path).values
+    assert single["distributed"]["sequence_parallel_size"] == single_sp
+    assert single["train"]["global_batch_size"] == 256 // single_sp
+    for mode in ("fixed", "variable"):
+        resolved = load_config(
+            path,
+            ["data.shot_mode=multi", f"data.chunking.mode={mode}", "distributed.world_size=192"],
+        )
+        cfg = resolved.values
+        contract = validate_config(cfg)
+        assert cfg["distributed"]["sequence_parallel_size"] == contract.sequence_parallel_size == 8
+        assert cfg["train"]["global_batch_size"] == 24
+        assert contract.sequence_packing.max_sequence_tokens == (
+            8 * cfg["train"]["sequence_packing"]["max_tokens_per_rank"]
+        )
+    raw = yaml.safe_load(path.read_text())
+    raw["data"]["shot_mode"] = "multi"
+    assert validate_config(raw).sequence_parallel_size == 8
+    raw["data"]["shot_mode"] = "single"
+    assert validate_config(raw).sequence_parallel_size == single_sp
+
+
+def test_explicit_sp_overrides_default_and_preserves_resolved_config(tmp_path: Path) -> None:
+    opts = [
+        "data.shot_mode=multi",
+        "distributed.world_size=192",
+        "train.gradient_accumulation_steps=2",
+    ]
+    resolved = load_config(FIRST, [*opts, "distributed.sequence_parallel_size=4"])
+    assert resolved.values["distributed"]["sequence_parallel_size"] == 4
+    assert resolved.values["train"]["global_batch_size"] == 96
+    by_mode = load_config(FIRST, ["distributed.sequence_parallel_size.multi=4", *opts])
+    assert by_mode.resolved_digest == resolved.resolved_digest
+    assert load_config(FIRST, [*opts, "distributed.sequence_parallel_size=8"]).resolved_digest == (
+        load_config(FIRST, opts).resolved_digest
+    )
+    saved = tmp_path / "resolved.json"
+    saved.write_text(json.dumps(resolved.values))
+    assert load_config(saved).resolved_digest == resolved.resolved_digest
+
+
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        ("distributed.world_size=12", "divisible"),
+        ("distributed.sequence_parallel_size=16", "attention heads"),
+        ("distributed.sequence_parallel_size.multi=0", "positive integer"),
+        ("distributed.sequence_parallel_size.single=true", "positive integer"),
+        ("distributed.sequence_parallel_size={single: 2}", "single and multi"),
+        ("train.global_batch_size=128", "global_batch_size"),
+    ],
+)
+def test_invalid_multi_shot_parallel_settings(override: str, match: str) -> None:
+    with pytest.raises(ConfigurationError, match=match):
+        cfg = load_config(FIRST, ["data.shot_mode=multi", override])
+        load_backend("solar_video").validate_config(cfg.values)
+
+
+def test_multi_shot_train_records_effective_parallelism(tmp_path: Path, monkeypatch) -> None:
+    from solar.backends.solar_video import training
+
+    configs = []
+    monkeypatch.setattr(training, "run_training", configs.append)
+    out = tmp_path / "multi"
+    args = ["train", "--config", str(FIRST)]
+    for override in (
+        "data.shot_mode=multi",
+        "distributed.world_size=192",
+        f"runtime.output_dir={out}",
+    ):
+        args.extend(["--set", override])
+    assert main(args) == 0
+    saved = json.loads((out / "resolved-config.json").read_text())
+    assert configs == [saved]
+    assert saved["distributed"]["sequence_parallel_size"] == 8
+    assert saved["train"]["global_batch_size"] == 24

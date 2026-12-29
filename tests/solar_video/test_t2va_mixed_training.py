@@ -158,22 +158,23 @@ def test_deterministic_blake2s_t2va_prob_and_validator_contracts(tmp_path: Path)
             encoding="utf-8"
         )
     )
-    assert cfg["data"]["t2va_prob"] == 0.5
+    assert cfg["data"]["t2va_prob"] == 0.7
     validate_config(cfg)
 
     missing_uc = copy.deepcopy(cfg)
+    missing_uc["data"]["text_encoding"] = "preencoded"
+    missing_uc["data"].pop("chunking")
     missing_uc["train"]["inverse_cfg"].pop("uncond_cache_path", None)
     with pytest.raises(ConfigurationError, match="uncond_cache_path"):
         validate_config(missing_uc)
 
-    bad_stage = yaml.safe_load(
+    causal = yaml.safe_load(
         (H3_RECIPES / "stage1-varlen-df-inversecfg-audio-lora384-sp2.yaml").read_text(
             encoding="utf-8"
         )
     )
-    bad_stage["data"]["t2va_prob"] = 0.25
-    with pytest.raises(ConfigurationError, match="stage0p5"):
-        validate_config(bad_stage)
+    causal["data"]["t2va_prob"] = 0.25
+    validate_config(causal)
 
     # Build a 16-sample dual-cond shard and verify deterministic blake2s mode selection:
     gen = torch.Generator().manual_seed(91)

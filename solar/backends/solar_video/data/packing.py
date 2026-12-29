@@ -135,7 +135,7 @@ def compute_sample_causal_tokens(
 
     num_text = int(sample.text_token_tags.numel())
     t_lat = sample_latent_frames(sample, default=default_latents)
-    total_chunks = t_lat // 5
+    total_chunks = len(sample.segments.video_ends) if sample.segments else t_lat // 5
     if total_chunks < 1:
         raise DataContractError(
             f"Stage 1 sample {sample.sample_id!r} has {t_lat} video latents (< 5, 0 chunks)"
@@ -147,6 +147,7 @@ def compute_sample_causal_tokens(
         latent_width,
         forcing_mode=forcing_mode,
         sampled_chunk=sampled_chunk,
+        segments=sample.causal_segments(total_chunks),
         patch_size=patch_size,
     )
 
@@ -178,6 +179,7 @@ class PackedPreencodedStream:
         max_samples_per_pack: int = DEFAULT_MAX_SAMPLES_PER_PACK,
         oversize_policy: str = "error",
         strategy: str = "best_fit",
+        resolution_budgets: tuple[int, ...] = (),
     ) -> None:
         if token_budget < 16:
             raise ValueError(f"token_budget must be >= 16, got {token_budget}")
@@ -196,6 +198,9 @@ class PackedPreencodedStream:
                 f"PackedPreencodedStream supports stage0p5, stage1, and stage1p5, got {stage!r}"
             )
 
+        if any(budget < 16 for budget in resolution_budgets):
+            raise ValueError("resolution budgets must be >= 16")
+        self.resolution_budgets = resolution_budgets
         self.base_stream = base_stream
         self.token_budget = int(token_budget)
         self.latent_height = int(latent_height)
@@ -223,19 +228,29 @@ class PackedPreencodedStream:
         self._draw_counter += 1
         return rng.randrange(total_chunks)
 
+    def _budget(self, locator: Mapping[str, Any]) -> int:
+        if self.resolution_budgets:
+            return self.resolution_budgets[locator["resolution"]]
+        return self.token_budget
+
     def _score_sample(self, sample: PreencodedSample, *, sampled_chunk: int | None) -> int:
+        height, width = self.latent_height, self.latent_width
+        if self.resolution_budgets:
+            if sample.target_latents is None:
+                raise DataContractError("Training across resolutions requires target_latents")
+            height, width = sample.target_latents.shape[-2:]
         if self.stage == "stage0p5":
             return compute_sample_bidirectional_tokens(
                 sample,
-                latent_height=self.latent_height,
-                latent_width=self.latent_width,
+                latent_height=height,
+                latent_width=width,
                 default_latents=self.default_latents,
                 patch_size=self.patch_size,
             )
         return compute_sample_causal_tokens(
             sample,
-            latent_height=self.latent_height,
-            latent_width=self.latent_width,
+            latent_height=height,
+            latent_width=width,
             forcing_mode=self.forcing_mode,
             sampled_chunk=sampled_chunk,
             default_latents=self.default_latents,
@@ -243,8 +258,25 @@ class PackedPreencodedStream:
         )
 
     def _crop_sample_to_chunks(self, sample: PreencodedSample, chunks: int) -> PreencodedSample:
-        new_v_lat = 5 * int(chunks) + 2
-        new_a_steps = audio_latents_for_video(latent_frames_to_pixel_frames(new_v_lat))
+        if sample.segments is not None:
+            spec = sample.segments.prefix(chunks)
+            new_v_lat, new_a_steps = spec.video_ends[-1], spec.audio_ends[-1]
+            keep = sum(spec.text_lengths) if spec.text_lengths else sample.text_token_tags.numel()
+            prompt = sample.prompt_embeds[:keep]
+            tags = sample.text_token_tags[:keep]
+            sample = replace(
+                sample,
+                segments=spec,
+                prompt_embeds=prompt,
+                text_token_tags=tags,
+                i2va_embeds=prompt if sample.has_anchor else None,
+                i2va_tags=tags if sample.has_anchor else None,
+                t2va_embeds=None if sample.has_anchor else prompt,
+                t2va_tags=None if sample.has_anchor else tags,
+            )
+        else:
+            new_v_lat = 5 * int(chunks) + 2
+            new_a_steps = audio_latents_for_video(latent_frames_to_pixel_frames(new_v_lat))
         new_target = (
             sample.target_latents[:, :new_v_lat].contiguous()
             if sample.target_latents is not None
@@ -272,15 +304,25 @@ class PackedPreencodedStream:
         sample: PreencodedSample,
         *,
         tokens: int,
+        budget: int,
         sampled_chunk: int | None,
     ) -> tuple[PreencodedSample, int, int | None, int | None]:
         if (
             self.oversize_policy != "crop_chunks"
-            or tokens <= self.token_budget
+            or tokens <= budget
             or sample.target_latents is None
         ):
             return sample, tokens, sampled_chunk, None
 
+        if sample.segments is not None:
+            upper = len(sample.segments.video_ends) if sampled_chunk is None else sampled_chunk + 1
+            for k in range(upper - 1, 0, -1):
+                candidate = self._crop_sample_to_chunks(sample, k)
+                chosen = None if sampled_chunk is None else k - 1
+                cost = self._score_sample(candidate, sampled_chunk=chosen)
+                if cost <= budget:
+                    return candidate, cost, chosen, k
+            return sample, tokens, sampled_chunk, None
         t_lat = int(sample.target_latents.shape[1])
         num_text = int(sample.text_token_tags.numel())
         if self.stage == "stage0p5":
@@ -298,7 +340,7 @@ class PackedPreencodedStream:
                     audio_channels=2,
                     has_anchor=sample.has_anchor,
                 )
-                if cand_tok <= self.token_budget:
+                if cand_tok <= budget:
                     return (
                         self._crop_sample_to_chunks(sample, k),
                         cand_tok,
@@ -324,7 +366,7 @@ class PackedPreencodedStream:
                 sampled_chunk=cand_chk,
                 patch_size=self.patch_size,
             )
-            if cand_tok <= self.token_budget:
+            if cand_tok <= budget:
                 return (
                     self._crop_sample_to_chunks(sample, k),
                     cand_tok,
@@ -337,11 +379,13 @@ class PackedPreencodedStream:
         while len(self._buffer) < self.packing_buffer_size:
             locator, sample = self.base_stream.next_with_locator()
             t_lat = sample_latent_frames(sample, default=self.default_latents)
-            total_chunks = max(t_lat // 5, 1)
+            total_chunks = (
+                len(sample.segments.video_ends) if sample.segments else max(t_lat // 5, 1)
+            )
             sampled_chunk = self._next_sampled_chunk(total_chunks)
             tokens = self._score_sample(sample, sampled_chunk=sampled_chunk)
             sample, tokens, sampled_chunk, cropped_k = self._maybe_crop_sample(
-                sample, tokens=tokens, sampled_chunk=sampled_chunk
+                sample, tokens=tokens, sampled_chunk=sampled_chunk, budget=self._budget(locator)
             )
             if cropped_k is not None:
                 self.cropped_oversize += 1
@@ -356,13 +400,15 @@ class PackedPreencodedStream:
     def next(self) -> PackedSampleBatch:
         while True:
             self._refill()
-            _head_loc, head_sample, head_tokens, head_chunk = self._buffer.popleft()
+            head_loc, head_sample, head_tokens, head_chunk = self._buffer.popleft()
 
-            if head_tokens > self.token_budget:
+            budget = self._budget(head_loc)
+            resolution = head_loc.get("resolution")
+            if head_tokens > budget:
                 if self.oversize_policy in {"error", "crop_chunks"}:
                     raise DataContractError(
                         f"sample {head_sample.sample_id!r} requires {head_tokens} tokens, "
-                        f"which exceeds packed sequence budget {self.token_budget}. "
+                        f"which exceeds packed sequence budget {budget}. "
                         "Increase train.sequence_packing.max_tokens_per_rank or set "
                         "oversize_policy='allow_single'/'skip'/'crop_chunks'."
                     )
@@ -373,7 +419,7 @@ class PackedPreencodedStream:
                     samples=(head_sample,),
                     sample_tokens=(head_tokens,),
                     active_tokens=head_tokens,
-                    token_budget=self.token_budget,
+                    token_budget=budget,
                     pad_to_tokens=None,
                     sampled_chunks=(head_chunk,),
                 )
@@ -383,18 +429,20 @@ class PackedPreencodedStream:
             chosen_chunks = [head_chunk]
             used = head_tokens
 
-            if len(chosen_samples) < self.max_samples_per_pack and used < self.token_budget:
+            if len(chosen_samples) < self.max_samples_per_pack and used < budget:
                 if self.strategy == "best_fit":
                     candidates = list(self._buffer)
                     while (
                         candidates
                         and len(chosen_samples) < self.max_samples_per_pack
-                        and used < self.token_budget
+                        and used < budget
                     ):
-                        remaining_budget = self.token_budget - used
+                        remaining_budget = budget - used
                         best_idx = -1
                         best_tokens = -1
                         for idx, cand in enumerate(candidates):
+                            if cand[0].get("resolution") != resolution:
+                                continue
                             c_tokens = cand[2]
                             if c_tokens <= remaining_budget and c_tokens > best_tokens:
                                 best_idx = idx
@@ -418,7 +466,8 @@ class PackedPreencodedStream:
                         _c_loc, c_sample, c_tokens, c_chunk = cand
                         if (
                             len(chosen_samples) < self.max_samples_per_pack
-                            and used + c_tokens <= self.token_budget
+                            and _c_loc.get("resolution") == resolution
+                            and used + c_tokens <= budget
                         ):
                             chosen_samples.append(c_sample)
                             chosen_tokens.append(c_tokens)
@@ -432,8 +481,8 @@ class PackedPreencodedStream:
                 samples=tuple(chosen_samples),
                 sample_tokens=tuple(chosen_tokens),
                 active_tokens=used,
-                token_budget=self.token_budget,
-                pad_to_tokens=self.token_budget if self.pad_to_max_tokens else None,
+                token_budget=budget,
+                pad_to_tokens=budget if self.pad_to_max_tokens else None,
                 sampled_chunks=tuple(chosen_chunks),
             )
 
@@ -491,7 +540,7 @@ class PackedPreencodedStream:
                 sample = self._crop_sample_to_chunks(sample, int(loc_dict["cropped_chunks"]))
             tok = self._score_sample(sample, sampled_chunk=s_chk)
             sample, tok, s_chk, cropped_k = self._maybe_crop_sample(
-                sample, tokens=tok, sampled_chunk=s_chk
+                sample, tokens=tok, sampled_chunk=s_chk, budget=self._budget(loc_dict)
             )
             if cropped_k is not None:
                 loc_dict["cropped_chunks"] = int(cropped_k)

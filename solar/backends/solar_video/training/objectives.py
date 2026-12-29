@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
 
 from solar.backends.solar_video.modeling.flow import shift_sigma
+from solar.backends.solar_video.modeling.layout import SegmentSpec
 
 
 def slice_image_only_prompt(
@@ -34,30 +36,95 @@ def slice_image_only_prompt(
     if last_vision - first_vision + 1 != int(vision_indices.numel()):
         raise ValueError("vision token span (tag == 0) must be contiguous for image_only uc")
     end = last_vision + 1
-    if prompt.ndim == 2:
-        return prompt[:end, :].contiguous(), tags[:end].contiguous()
-    return prompt[:, :end, :].contiguous(), tags[:, :end].contiguous() if tags.ndim == 2 else tags[
-        :end
-    ].contiguous()
+    return prompt[..., :end, :].contiguous(), tags[:end].contiguous()
+
+
+def unconditional_prompt(
+    prompt: torch.Tensor,
+    tags: torch.Tensor,
+    segments: SegmentSpec | None,
+    *,
+    image_only: bool,
+    empty_prompt: torch.Tensor | None,
+    empty_tags: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, SegmentSpec | None]:
+    """Replace each caption independently, retaining the first image prefix if present."""
+
+    lengths = segments.text_lengths if segments is not None else ()
+    if lengths and sum(lengths) != tags.numel():
+        raise ValueError("segment text lengths do not match the prompt")
+    count = len(lengths) or 1
+    parts: list[tuple[torch.Tensor, torch.Tensor]] = []
+    if image_only:
+        end = lengths[0] if lengths else tags.numel()
+        parts.append(slice_image_only_prompt(prompt[..., :end, :], tags[:end]))
+    missing = count - len(parts)
+    if missing:
+        if empty_prompt is None or empty_tags is None:
+            raise ValueError("inverse CFG requires cached empty embeddings for text-only prompts")
+        empty = empty_prompt.to(device=prompt.device, dtype=prompt.dtype)
+        empty_ids = empty_tags.to(device=tags.device, dtype=tags.dtype).reshape(-1)
+        if empty.ndim == 3 and empty.shape[0] == 1:
+            empty = empty[0]
+        if empty.shape != (empty_ids.numel(), prompt.shape[-1]) or not empty_ids.numel():
+            raise ValueError("cached empty prompt does not match the text shape or tags")
+        if prompt.ndim == 3:
+            empty = empty.unsqueeze(0).expand(prompt.shape[0], -1, -1)
+        parts.extend([(empty, empty_ids)] * missing)
+    if segments is not None and lengths:
+        segments = replace(segments, text_lengths=tuple(t.numel() for _, t in parts))
+    if len(parts) == 1:
+        return parts[0][0], parts[0][1], segments
+    return torch.cat([p for p, _ in parts], dim=-2), torch.cat([t for _, t in parts]), segments
 
 
 def inverse_cfg_velocity(
     cond_velocity: torch.Tensor,
     uncond_velocity: torch.Tensor,
     *,
-    scale: float,
+    scale: float | torch.Tensor,
 ) -> torch.Tensor:
     """Compute Inverse CFG velocity in FP32: ``v_tilde = (v_c + (s - 1) * sg(v_uc)) / s``.
 
-    Stop-gradient on ``uncond_velocity`` prevents pushing the unconditional branch away,
-    while dividing by ``s`` keeps loss scale and gradient norm matched to standard FM.
+    A tensor scale must broadcast to the velocity shape. Only the conditional
+    prediction receives gradients from this loss.
     """
 
-    s = float(scale)
     cond_f = cond_velocity.float()
-    if s <= 1.0:
+    if isinstance(scale, torch.Tensor):
+        s = scale.to(device=cond_f.device, dtype=torch.float32).clamp_min(1.0)
+    elif scale <= 1.0:
         return cond_f
+    else:
+        s = float(scale)
     return (cond_f + (s - 1.0) * uncond_velocity.detach().float()) / s
+
+
+def scheduled_inverse_cfg(
+    cond: torch.Tensor,
+    uncond: torch.Tensor,
+    sigma: float | torch.Tensor,
+    *,
+    scale: float,
+    sigma_min: float = 0.15,
+    schedule: str = "constant",
+) -> torch.Tensor:
+    """Apply inverse CFG using the modality's shifted noise level.
+
+    The default preserves the fixed scale above the original hard threshold.
+    The sigma schedule interpolates continuously from 1 to the configured
+    scale over the full noise range, independently of the threshold.
+    """
+
+    if schedule not in {"constant", "sigma"}:
+        raise ValueError(f"unsupported inverse CFG schedule {schedule!r}")
+    if scale <= 1.0:
+        return cond.float()
+    level = torch.as_tensor(sigma, device=cond.device, dtype=torch.float32)
+    if schedule == "sigma":
+        return inverse_cfg_velocity(cond, uncond, scale=1.0 + (scale - 1.0) * level)
+    corrected = inverse_cfg_velocity(cond, uncond, scale=scale)
+    return torch.where(level >= sigma_min, corrected, cond.float())
 
 
 def masked_feature_mse(
@@ -123,6 +190,8 @@ __all__ = [
     "inverse_cfg_velocity",
     "joint_flow_matching_loss",
     "masked_feature_mse",
+    "scheduled_inverse_cfg",
     "slice_image_only_prompt",
     "supervised_mean_scale",
+    "unconditional_prompt",
 ]

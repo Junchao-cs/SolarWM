@@ -40,8 +40,10 @@ h3 = [
 ]
 solar_video = [
   "torch>=2.5",
+  "torchvision>=0.20",
+  "pillow>=11",
   "diffusers==0.40.0",
-  "transformers>=4.46.2",
+  "transformers>=5.12.1,<6",
   "peft==0.20.0",
   "safetensors>=0.4",
   "einops>=0.8",
