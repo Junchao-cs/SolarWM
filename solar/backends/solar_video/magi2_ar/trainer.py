@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 
-from .backbone import Backbone, synchronize_gradients
+from .backbone import Backbone, expert_key, synchronize_gradients
 from .catalog import Catalog
 from .config import validate
 from .memory import local as local_tensor
@@ -46,13 +46,18 @@ def _empty(path):
     return prompt
 
 
-def _sample(catalog, mesh, config, step):
+def _sample(catalog, mesh, config, step, *, validation=None):
     sp = mesh["sp"]
     position = step * mesh["dp"].size() + mesh["dp"].get_local_rank()
     src = dist.get_global_rank(sp.get_group(), 0)
+    if validation:
+        position %= len(validation)
     header = [None]
     if sp.get_local_rank() == 0:
-        data, meta, epoch = catalog.sample(position)
+        if validation:
+            data, meta, epoch = catalog.validation_sample(validation[position])
+        else:
+            data, meta, epoch = catalog.sample(position)
         fields = {k: meta[k] for k in ("source_sha256", "shot_tokens", "prompt_tokens")}
         header[0] = (fields, epoch, {k: list(v.shape) for k, v in data.items()})
     dist.broadcast_object_list(
@@ -96,11 +101,15 @@ def _signature(config, fingerprint):
         "runtime": None,
         "train": {**config["train"], "max_steps": None},
     }
+    for flag in ("freeze_router", "freeze_routed_experts"):
+        if not cfg["train"].get(flag):
+            # Older all-trainable snapshots predate these flags.
+            cfg["train"].pop(flag, None)
     return hashlib.sha256((json.dumps(cfg, sort_keys=True) + fingerprint).encode()).hexdigest()
 
 
 def _checkpoint(folder, model, optimizer, step, signature):
-    """Write only local FP32 shards. Publish completion after every rank has synced."""
+    """Save local weights and Adam state, then publish completion after all ranks sync."""
     rank = dist.get_rank()
     directory = folder / f"step-{step:08d}"
     directory.mkdir(exist_ok=True, parents=True)
@@ -109,6 +118,9 @@ def _checkpoint(folder, model, optimizer, step, signature):
         raise FileExistsError(path)
     state = {}
     for name, param in model.named_parameters():
+        if not param.requires_grad:
+            state[name] = (local_tensor(param),)
+            continue
         slot = optimizer.state[param]
         state[name] = (
             param.to_local(),
@@ -149,13 +161,24 @@ def _restore(folder, model, optimizer, signature):
     )
     if saved["rank"] != rank or saved["signature"] != signature or saved["step"] != record["step"]:
         raise ValueError("incompatible checkpoint rank")
+    if set(saved["state"]) != {name for name, _ in model.named_parameters()}:
+        raise ValueError("checkpoint parameter names disagree")
     for name, p in model.named_parameters():
-        master, m1, m2, t = saved["state"][name]
+        entry = saved["state"][name]
+        if len(entry) != (4 if p.requires_grad else 1):
+            raise ValueError(f"checkpoint trainable mask mismatch for {name}")
+        if not p.requires_grad:
+            target = local_tensor(p)
+            if entry[0].shape != target.shape or entry[0].dtype != p.dtype:
+                raise ValueError("invalid frozen parameter shard")
+            target.copy_(entry[0])
+            continue
+        master, m1, m2, t = entry
         if int(t) != record["step"] or any(v.shape != p.to_local().shape for v in (master, m1, m2)):
             raise ValueError("invalid Adam state")
         p.to_local().copy_(master)
         slot = optimizer.state[p]
-        slot["step"] = t.cuda()
+        slot["step"] = t.to(p.device)
         for key, value in (("exp_avg", m1), ("exp_avg_sq", m2)):
             slot[key] = torch.empty_like(p)
             slot[key].to_local().copy_(value)
@@ -200,6 +223,57 @@ def _record_windows(batch, mesh, grad):
     return windows.view(-1, len(info))
 
 
+@torch.no_grad()
+def _validate(model, catalog, mesh, config, keys, step):
+    """Score fixed held-out windows without advancing the training sampler or RNG."""
+    replicas = mesh["dp"].size()
+    rank = mesh["sp"].get_local_rank()
+    group = mesh["sp"].get_group()
+    model.eval()
+    try:
+        for window in range((len(keys) + replicas - 1) // replicas):
+            # All DP replicas participate in the same FSDP collectives. The last
+            # round can have repeated inputs, which are excluded from reporting.
+            args = _sample(catalog, mesh, config, window, validation=keys)
+            batch = prepare(*args)
+            pred = model(batch)
+            losses = local_losses(pred, None, batch, rank, config["train"]["inverse_cfg"])
+            dist.all_reduce(losses, group=group)
+            if not torch.isfinite(losses).all():
+                raise FloatingPointError("non-finite validation loss")
+            if rank == 0:
+                info = torch.cat(
+                    (
+                        losses.double(),
+                        losses.new_tensor(
+                            [batch.start, len(batch.ends), batch.history, batch.ends[-1]],
+                            dtype=torch.float64,
+                        ),
+                    )
+                )
+                values = info.new_empty(replicas * len(info))
+                dist.all_gather_into_tensor(values, info, group=mesh["dp"].get_group())
+                if dist.get_rank() == 0:
+                    for i, (v, a, start, n, h, tokens) in enumerate(
+                        values.view(replicas, -1).tolist()
+                    ):
+                        index = window * replicas + i
+                        if index < len(keys):
+                            result = dict(
+                                step=step,
+                                case=keys[index],
+                                video=v,
+                                audio=a,
+                                start=int(start),
+                                chunks=int(n),
+                                history=int(h),
+                                tokens=int(tokens),
+                            )
+                            print("validation", json.dumps(result), flush=True)
+    finally:
+        model.train()
+
+
 def run_training(config):
     validate(config)
     train = config["train"]
@@ -214,9 +288,18 @@ def run_training(config):
         mesh = init_device_mesh("cuda", (dp, sp), mesh_dim_names=("dp", "sp"))
         local = mesh["sp"].get_local_rank()
         catalog = (
-            Catalog(config["data"]["index_root"], config["data"]["seed"]) if local == 0 else None
+            Catalog(
+                config["data"]["index_root"],
+                config["data"]["seed"],
+                config["data"].get("holdout_manifest"),
+            )
+            if local == 0
+            else None
         )
-        fingerprint = [catalog.fingerprint if catalog else None]
+        fingerprint = [
+            catalog.fingerprint if catalog else None,
+            list(catalog.validation) if catalog else None,
+        ]
         group = mesh["sp"].get_group()
         dist.broadcast_object_list(fingerprint, src=dist.get_global_rank(group, 0), group=group)
         signature = _signature(config, fingerprint[0])
@@ -232,9 +315,21 @@ def run_training(config):
             config["model"]["architecture_config"],
             config["model"]["checkpoint_path"],
             stream=stream,
+            freeze_router=train.get("freeze_router", False),
+            freeze_routed_experts=train.get("freeze_routed_experts", False),
         )
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        if not dist.get_rank():
+            # All native trainable tensors except routed experts are replicated
+            # across SP. DTensor numel includes the full DP-sharded dimension.
+            count = sum(
+                p.numel() * (sp if expert_key(name) else 1)
+                for name, p in model.named_parameters()
+                if p.requires_grad
+            )
+            print("trainable parameters", count, flush=True)
         optimizer = torch.optim.AdamW(
-            model.parameters(),
+            trainable,
             lr=opt["learning_rate"],
             betas=tuple(opt["betas"]),
             eps=opt["epsilon"],
@@ -247,6 +342,11 @@ def run_training(config):
             move_moments(optimizer, to_cpu=True)
         if start >= train["max_steps"]:
             raise ValueError("no remaining updates")
+        # Materialize the world communicator's reduction buffers before activation
+        # and gradient memory reach their high-water marks on the first step.
+        dist.all_reduce(torch.zeros(3, device="cuda", dtype=torch.float64))
+        dist.all_reduce(torch.zeros(3, device="cuda"))
+        dist.barrier()
         for index in range(start, train["max_steps"]):
             torch.cuda.reset_peak_memory_stats()
             timer = time.monotonic()
@@ -262,6 +362,7 @@ def run_training(config):
                 if empty is not None
                 else None
             )
+            del args
             if stream:
                 batch.x.requires_grad_(True)
             if stream and not dist.get_rank():
@@ -276,6 +377,10 @@ def run_training(config):
             loss.backward()
             backward_peak = torch.cuda.max_memory_allocated()
             history_grad = _history_norm(batch, group) if stream else 0.0
+            if stream and index == start:
+                # NCCL also allocates memory outside the PyTorch caching allocator.
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
             norms = synchronize_gradients(model, opt["gradient_clip"])
             stats = torch.cat((loss.detach()[None], losses.detach())) / dp
             dist.all_reduce(stats)
@@ -350,10 +455,13 @@ def run_training(config):
                     ),
                     flush=True,
                 )
+            del pred, blank, batch, loss, losses
             if step % ckpt["interval"] == 0 or step == train["max_steps"]:
                 _checkpoint(
                     Path(config["runtime"]["output_dir"]), model, optimizer, step, signature
                 )
+                if fingerprint[1]:
+                    _validate(model, catalog, mesh, config, fingerprint[1], step)
     except Exception:
         # Report the originating rank before teardown can block on peer work.
         traceback.print_exc()

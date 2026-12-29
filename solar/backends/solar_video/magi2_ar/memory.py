@@ -107,7 +107,13 @@ def _mix(mixer, branch, streams, context, args, rows):
         before.append(h)
         after.append(r)
         inputs.append(x)
-    branch_out = _branch(branch, torch.cat(inputs), *args)
+    # Frozen experts already implement a bounded replay. The block checkpoint
+    # still wraps the complete layer, including the MLP and its projections.
+    expert = getattr(branch, "moe_mlp", None)
+    if expert is not None and not (expert.W_gate_up.requires_grad or expert.W_down.requires_grad):
+        branch_out = branch(torch.cat(inputs), *args)
+    else:
+        branch_out = _branch(branch, torch.cat(inputs), *args)
     del inputs
     pieces = []
     for s, y, h, r in zip(parts, branch_out.split(rows), before, after, strict=True):

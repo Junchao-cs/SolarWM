@@ -34,7 +34,7 @@ def member(stream, row, metadata=False):
 
 
 class Catalog:
-    def __init__(self, root, seed):
+    def __init__(self, root, seed, holdout=None):
         self.root = Path(root).resolve()
         ready = json.loads((self.root / "READY.json").read_bytes())
         if (
@@ -71,16 +71,57 @@ class Catalog:
         self.epoch = None
         self.fingerprint = digest(raw) + ":" + ready["manifests"]["split-v1.json"]["sha256"]
 
-    def sample(self, position):
-        import torch
-        from safetensors.torch import load
+        self.excluded = set()
+        self.validation = {}
+        if holdout:
+            data = Path(holdout).read_bytes()
+            self._reserve(json.loads(data))
+            self.fingerprint += ":" + digest(data)
 
-        epoch, idx = divmod(position, len(self.rows))
+    def _reserve(self, plan):
+        items = plan["items"]
+        selected = plan["validate"]
+        if (
+            plan["schema"] != "solarwm.magi2.holdout.v1"
+            or not selected
+            or len(set(selected)) != len(selected)
+            or not set(selected).issubset(items)
+            or len(set(items.values())) != len(items)
+        ):
+            raise ValueError("invalid held-out case list")
+        wanted = set(items.values())
+        locations = {}
+        for i, row in enumerate(self.rows):
+            key = json.loads(row)["source_sha256"]
+            if key in wanted:
+                self.excluded.add(i)
+                locations.setdefault(key, i)
+        if set(locations) != wanted or len(self.excluded) >= len(self.rows):
+            raise ValueError("held-out sources missing or no training examples left")
+        self.validation = {k: locations[items[k]] for k in selected}
+
+    def __len__(self):
+        return len(self.rows) - len(self.excluded)
+
+    def validation_sample(self, key):
+        return self._read(self.validation[key], 0)
+
+    def sample(self, position):
+        epoch, idx = divmod(position, len(self))
         if epoch != self.epoch:
             self.order = list(range(len(self.rows)))
             random.Random(self.seed + epoch).shuffle(self.order)
+            # Preserve the original shuffle and skip all appearances of held-out sources.
+            if self.excluded:
+                self.order = [i for i in self.order if i not in self.excluded]
             self.epoch = epoch
-        row = json.loads(self.rows[self.order[idx]])
+        return self._read(self.order[idx], epoch)
+
+    def _read(self, index, epoch):
+        import torch
+        from safetensors.torch import load
+
+        row = json.loads(self.rows[index])
         path = (self.root / row["shard"]).resolve()
         if not path.is_relative_to(self.root):
             raise ValueError("unsafe sample path")

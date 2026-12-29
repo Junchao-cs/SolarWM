@@ -20,6 +20,21 @@ def expert_key(key):
     return key.endswith((".W_gate_up", ".W_down"))
 
 
+def is_router(name):
+    return name.endswith(".router.weight")
+
+
+def frozen_parameter(name, freeze_router, freeze_routed_experts):
+    return (freeze_router and is_router(name)) or (freeze_routed_experts and expert_key(name))
+
+
+def freeze_native(module, *, freeze_router, freeze_routed_experts):
+    """Keep routing, weighting and expert input derivatives in the regular graph."""
+    for name, param in module.named_parameters():
+        if frozen_parameter(name, freeze_router, freeze_routed_experts):
+            param.requires_grad_(False)
+
+
 def shard_span(length, world, rank):
     """Default FSDP2 Shard(0) uses torch.chunk, including empty trailing shards."""
     width = (length + world - 1) // world
@@ -29,10 +44,24 @@ def shard_span(length, world, rank):
 class _Block(nn.Module):
     """Keep fp32 optimizer shards while using each native kernel's input dtype."""
 
-    def __init__(self, block):
+    def __init__(self, block, *, native_experts=False):
         super().__init__()
-        self.low = {n for n, p in block.named_parameters() if p.dtype == torch.bfloat16}
-        self.block = block.float()
+        self.low = {
+            name
+            for name, p in block.named_parameters()
+            if p.dtype == torch.bfloat16 and not (native_experts and expert_key(name))
+        }
+        if not native_experts:
+            self.block = block.float()
+            return
+        # Construct FP32 masters only for the tensors cast at the kernel boundary.
+        # The frozen routed matrices are already in their native BF16 format.
+        for name in sorted(self.low):
+            path, _, field = name.rpartition(".")
+            owner = block.get_submodule(path)
+            param = getattr(owner, field)
+            setattr(owner, field, nn.Parameter(param.float(), requires_grad=param.requires_grad))
+        self.block = block
 
     def forward(self, x, rope, context):
         weights = {n: p.bfloat16() for n, p in self.block.named_parameters() if n in self.low}
@@ -75,7 +104,16 @@ def _load_slice(root, key, target, source_dtype, mesh, owner):
 
 
 class Backbone(nn.Module):
-    def __init__(self, mesh, config_path, root, *, stream=False):
+    def __init__(
+        self,
+        mesh,
+        config_path,
+        root,
+        *,
+        stream=False,
+        freeze_router=False,
+        freeze_routed_experts=False,
+    ):
         super().__init__()
         from inference.common.magi2_config import load_config
         from inference.infra import parallel
@@ -83,6 +121,8 @@ class Backbone(nn.Module):
         from torch.distributed.fsdp import fully_shard
 
         self.stream = stream
+        self.freeze_router = freeze_router
+        self.freeze_routed_experts = freeze_routed_experts
         self.mesh = mesh
         self.sp = mesh["sp"].size()
         self.rank = mesh["sp"].get_local_rank()
@@ -97,6 +137,9 @@ class Backbone(nn.Module):
         ):
             core = native.Magi2Transformer(cfg)
         adapt_model(core, native, self.group, stream=stream)
+        freeze_native(
+            core, freeze_router=freeze_router, freeze_routed_experts=freeze_routed_experts
+        )
         root = Path(root)
         index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
         if set(index) != set(core.state_dict()):
@@ -106,10 +149,22 @@ class Backbone(nn.Module):
         if any(Path(f).name != f for f in files):
             raise ValueError("invalid weight index filename")
 
+        native_experts = freeze_router and freeze_routed_experts
+
         def materialize(module, prefix, transformer=False):
             state = module.state_dict()
-            unit = _Block(module) if transformer else module
-            fully_shard(unit, mesh=mesh["dp"], reshard_after_forward=True)
+            unit = _Block(module, native_experts=native_experts) if transformer else module
+            ignored = set()
+            if native_experts and transformer and isinstance(module.mlp, native.MoELayer):
+                # FSDP2 on PyTorch 2.8 requires one original dtype per group.
+                # Replicate only the small, immutable FP32 gate. The nested
+                # BF16 group owns both routed matrices, including their replay.
+                routed = module.mlp.moe_mlp
+                ignored.add(routed.router.weight)
+                fully_shard(
+                    routed, mesh=mesh["dp"], reshard_after_forward=True, ignored_params=ignored
+                )
+            fully_shard(unit, mesh=mesh["dp"], reshard_after_forward=True, ignored_params=ignored)
             unit.to_empty(device=torch.device("cuda", torch.cuda.current_device()))
             for name, tensor in module.state_dict(keep_vars=True).items():
                 key = prefix + "." + name
@@ -131,12 +186,21 @@ class Backbone(nn.Module):
             self.layers.append(materialize(layer, f"block.layers.{i}", True))
             if not dist.get_rank():
                 print("loaded layer", i + 1, "of", len(core.block.layers), flush=True)
-        fully_shard(self, mesh=mesh["dp"], reshard_after_forward=True)
-        if not all(
-            p.requires_grad and p.dtype == torch.float32 and hasattr(p, "to_local")
-            for p in self.parameters()
-        ):
-            raise RuntimeError("all master parameters must be trainable FSDP shards")
+        ignored = {p for name, p in self.named_parameters() if native_experts and is_router(name)}
+        fully_shard(self, mesh=mesh["dp"], reshard_after_forward=True, ignored_params=ignored)
+
+        def parameter_matches(name, param):
+            trainable = not frozen_parameter(name, freeze_router, freeze_routed_experts)
+            dtype = torch.bfloat16 if native_experts and expert_key(name) else torch.float32
+            sharded = not (native_experts and is_router(name))
+            return (
+                param.requires_grad == trainable
+                and param.dtype == dtype
+                and hasattr(param, "to_local") == sharded
+            )
+
+        if not all(parameter_matches(name, p) for name, p in self.named_parameters()):
+            raise RuntimeError("unexpected master parameter dtype, sharding or training mask")
 
     def forward(self, batch):
         from inference.model.magi2 import TEXT, ForwardContext
@@ -173,8 +237,14 @@ class Backbone(nn.Module):
 @torch.no_grad()
 def synchronize_gradients(model, clip):
     """FSDP averages replicas. Sum sequence slices once for shared tensors."""
-    norm = torch.zeros(3, device="cuda", dtype=torch.float64)
+    norm = torch.zeros(3, device=next(model.parameters()).device, dtype=torch.float64)
+    frozen = model.freeze_router
+    frozen_experts = model.freeze_routed_experts
     for name, param in model.named_parameters():
+        if frozen_parameter(name, frozen, frozen_experts):
+            if param.requires_grad or param.grad is not None:
+                raise RuntimeError(f"unexpected gradient on frozen parameter: {name}")
+            continue
         if param.grad is None:
             raise RuntimeError(f"missing trainable gradient: {name}")
         grad = param.grad.to_local()
@@ -186,13 +256,15 @@ def synchronize_gradients(model, clip):
             norm[0].add_(sq)
             if expert:
                 norm[1].add_(sq)
-            elif name.endswith(".router.weight"):
+            elif is_router(name):
                 norm[2].add_(sq)
     dist.all_reduce(norm)
     norm.sqrt_()
-    if not torch.isfinite(norm).all() or (norm <= 0).any():
+    active = norm.new_tensor([True, not frozen_experts, not frozen], dtype=torch.bool)
+    if not torch.isfinite(norm).all() or not torch.equal(norm > 0, active):
         raise FloatingPointError(f"invalid total/expert/router gradients {norm.tolist()}")
     factor = (clip / (norm[0] + 1e-6)).clamp(max=1)
     for p in model.parameters():
-        p.grad.to_local().mul_(factor)
+        if p.requires_grad:
+            p.grad.to_local().mul_(factor)
     return norm.tolist()

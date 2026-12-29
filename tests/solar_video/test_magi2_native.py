@@ -304,3 +304,84 @@ def test_hot_expert_only_tiles_activation(monkeypatch):
     assert torch.equal(out, ref)
     for actual, expected in zip(grads, ref_grads, strict=True):
         assert torch.equal(actual, expected)
+
+
+def test_native_training_mask_keeps_gradients_through_frozen_routes():
+    from solar.backends.solar_video.magi2_ar.backbone import freeze_native
+    from solar.backends.solar_video.magi2_ar.trainer import _signature
+
+    _, _, cfg = example()
+    assert cfg["train"]["freeze_router"] and cfg["train"]["freeze_routed_experts"]
+    assert cfg["checkpoint"]["interval"] == 500
+    torch.manual_seed(556)
+    core = torch.nn.Module()
+    core.moe = torch.nn.Module()
+    core.moe.router = torch.nn.Linear(4, 2, bias=False)
+    core.moe.W_gate_up = torch.nn.Parameter(torch.randn(2, 4, 6))
+    core.moe.W_down = torch.nn.Parameter(torch.randn(2, 6, 4))
+    core.shared = torch.nn.Linear(4, 4)
+    core.modality = torch.nn.Linear(4, 4)
+    core.attention = torch.nn.Linear(4, 4)
+    x = torch.randn(7, 4, requires_grad=True)
+
+    def run():
+        core.zero_grad(set_to_none=True)
+        x.grad = None
+        h = core.attention(x)
+        probs = core.moe.router(h).sigmoid()
+        probs.retain_grad()
+        experts = (h @ core.moe.W_gate_up).tanh() @ core.moe.W_down
+        routed = torch.einsum("te,etd->td", probs, experts)
+        out = routed + (core.shared(h) + core.modality(h))
+        out.square().mean().backward()
+        return [out.detach(), x.grad.clone(), probs.grad.clone()] + [
+            p.grad.clone() for k, p in core.named_parameters() if not k.startswith("moe.")
+        ]
+
+    baseline = run()
+    freeze_native(core, freeze_router=True, freeze_routed_experts=True)
+    comparison = run()
+    assert all(torch.equal(x, y) for x, y in zip(baseline, comparison, strict=True))
+    assert all(t.norm() > 0 for t in comparison)
+    saved = {k: v.detach().clone() for k, v in core.named_parameters()}
+    trainable = [p for p in core.parameters() if p.requires_grad]
+    adam = torch.optim.AdamW(trainable, lr=1e-4)
+    adam.step()
+    for k, v in core.named_parameters():
+        assert torch.equal(saved[k], v) == k.startswith("moe.")
+        assert (v.grad is None) == k.startswith("moe.")
+        assert (v not in adam.state) == k.startswith("moe.")
+
+    signed = _signature(cfg, "same-data")
+    cfg["train"]["freeze_routed_experts"] = False
+    assert _signature(cfg, "same-data") != signed
+    cfg["train"]["freeze_router"] = "yes"
+    with pytest.raises(ConfigurationError):
+        SolarVideoBackend().validate_config(cfg)
+
+
+def test_exclude_held_out_sources_without_reshuffling():
+    import json
+    import random
+
+    from solar.backends.solar_video.magi2_ar.catalog import Catalog
+
+    ds = Catalog.__new__(Catalog)
+    ds.seed, ds.epoch, ds.excluded = 42, None, set()
+    ds.rows = [json.dumps({"source_sha256": k}) for k in ("a", "b", "c", "a", "d", "e")]
+    ds._read = lambda i, epoch: (i, epoch)
+    plan = {
+        "schema": "solarwm.magi2.holdout.v1",
+        "items": {"first": "a", "second": "d"},
+        "validate": ["second"],
+    }
+    ds._reserve(plan)
+    assert len(ds) == 3
+    assert ds.validation_sample("second") == (4, 0)
+    for epoch in (0, 1, 0):
+        order = list(range(6))
+        random.Random(ds.seed + epoch).shuffle(order)
+        expected = [(i, epoch) for i in order if i not in {0, 3, 4}]
+        assert [ds.sample(len(ds) * epoch + j) for j in range(3)] == expected
+    with pytest.raises(ValueError):
+        ds._reserve(dict(plan, validate=["first", "first"]))

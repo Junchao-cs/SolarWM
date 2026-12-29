@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from itertools import accumulate
 from types import MethodType
 
 import torch
@@ -235,10 +236,14 @@ def expert_forward(x, probs, ids, up, down, activation, tile_rows=65536, combine
     sizes = expert_tiles(boundaries, tile_rows)
     pieces = []
     start = first = 0
-    for w1, w2 in zip(up.split(sizes), down.split(sizes), strict=True):
+    stops = [boundaries[i - 1] for i in accumulate(sizes)]
+    lengths = [stop - start for start, stop in zip([0, *stops[:-1]], stops, strict=True)]
+    for block, w1, w2 in zip(
+        padded.split(lengths), up.split(sizes), down.split(sizes), strict=True
+    ):
         last = first + len(w1)
         stop = boundaries[last - 1]
-        args = (padded[start:stop], w1, w2, ends[first:last] - start, activation, tile_rows)
+        args = (block, w1, w2, ends[first:last] - start, activation, tile_rows)
         if torch.is_grad_enabled():
             piece = checkpoint(_tile, *args, use_reentrant=False, preserve_rng_state=False)
         else:
@@ -246,11 +251,72 @@ def expert_forward(x, probs, ids, up, down, activation, tile_rows=65536, combine
         pieces.append(piece)
         first, start = last, stop
     rows = torch.cat(pieces)
-    del pieces, piece, padded, args
+    del pieces, piece, block, padded, args
     if combine_rows:
         return _CombineRoutes.apply(rows, probs, inverse, combine_rows)
     real = rows.index_select(0, inverse).view(len(x), -1, x.size(-1))
     return (real.float() * probs.unsqueeze(-1)).sum(1).to(x.dtype)
+
+
+def _expert_batches(ends, limit):
+    boundaries = ends.tolist()
+    batches = []
+    row = first = 0
+    for size in expert_tiles(boundaries, limit):
+        last = first + size
+        stop = boundaries[last - 1]
+        batches.append((slice(row, stop), slice(first, last)))
+        row, first = stop, last
+    return batches
+
+
+class _FrozenExperts(torch.autograd.Function):
+    """Replay one group of frozen experts at a time for the input and gating VJP."""
+
+    @staticmethod
+    def forward(ctx, x, probs, ids, up, down, activation, tile_rows, combine_rows):
+        order, slots, inverse, ends = expert_layout(ids, len(up))
+        ctx.batches = _expert_batches(ends, tile_rows)
+        ctx.activation, ctx.limit = activation, tile_rows
+        # Use a final zero token and zero route for alignment holes. No expert
+        # receives more than one tile, even when its token count exceeds the limit.
+        size = ctx.batches[-1][0].stop
+        routes = order.new_full((size,), order.numel())
+        routes[slots] = order
+        source = routes // ids.size(-1)
+        ctx.save_for_backward(x, probs, routes, source, inverse, ends, up, down)
+        padded = F.pad(x, (0, 0, 0, 1))
+        rows = x.new_empty(size, x.size(-1))
+        for part, experts in ctx.batches:
+            block = padded.index_select(0, source[part])
+            offsets = ends[experts] - part.start
+            rows[part] = _tile(block, up[experts], down[experts], offsets, activation, tile_rows)
+        return _CombineRoutes.apply(rows, probs, inverse, combine_rows)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        x, probs, routes, source, inverse, ends, up, down = ctx.saved_tensors
+        padded = F.pad(x, (0, 0, 0, 1))
+        weights = F.pad(probs.reshape(-1), (0, 1))
+        dy = F.pad(grad, (0, 0, 0, 1))
+        dx = x.new_empty(len(source), x.size(-1))
+        dp = probs.new_empty(len(source))
+        for part, experts in ctx.batches:
+            token = source[part]
+            block = padded.index_select(0, token).requires_grad_(True)
+            offsets = ends[experts] - part.start
+            with torch.enable_grad():
+                y = _tile(block, up[experts], down[experts], offsets, ctx.activation, ctx.limit)
+            g = dy.index_select(0, token).float()
+            dp[part] = (y.float() * g).sum(-1)
+            drows = (g * weights.index_select(0, routes[part])[:, None]).to(y.dtype)
+            dx[part] = torch.autograd.grad(y, block, drows)[0]
+            del block, y, g, drows
+        # Same single index_select backward as the ordinary padded gather.
+        # Combining tile results via successive adds would change BF16 rounding.
+        dx = torch.ops.aten.index_select_backward(dx, padded.shape, 0, source)[:-1]
+        return dx, dp.index_select(0, inverse).view_as(probs), None, None, None, None, None, None
 
 
 def _experts(self, x):
@@ -272,7 +338,13 @@ def _experts(self, x):
             65536,
             self.combine_rows,
         )
-        if self.combine_rows and torch.is_grad_enabled():
+        if (
+            self.combine_rows
+            and torch.is_grad_enabled()
+            and not (self.W_gate_up.requires_grad or self.W_down.requires_grad)
+        ):
+            out = _FrozenExperts.apply(*args)
+        elif self.combine_rows and torch.is_grad_enabled():
             # Keep at most one head of routed rows live during backward.
             out = checkpoint(expert_forward, *args, use_reentrant=False, preserve_rng_state=False)
         else:

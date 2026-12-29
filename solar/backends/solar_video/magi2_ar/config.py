@@ -73,6 +73,10 @@ def validate(config):
         "valid inverse guidance",
     )
     require(type(train.get("stream_activations", False)) is bool, "boolean stream_activations")
+    require(type(train.get("freeze_router", False)) is bool, "boolean freeze_router")
+    require(
+        type(train.get("freeze_routed_experts", False)) is bool, "boolean freeze_routed_experts"
+    )
     limits = train["sequence_packing"].get("initial_token_budgets", [])
     require(
         isinstance(limits, list)
