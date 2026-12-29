@@ -155,3 +155,34 @@ def test_tiled_expert_output_and_all_gradients(monkeypatch):
         strict=True,
     ):
         torch.testing.assert_close(a, b, atol=2e-5, rtol=1e-5)
+
+
+def test_each_caption_row_is_visible_once_and_both_branches_fit():
+    data, meta, cfg = example()
+    batch = prepare(data, meta, 0, cfg, 42)
+    assert batch.text_sizes == [10, 4, 0]
+    torch.testing.assert_close(batch.coords[batch.mod == 2, 0], torch.arange(2, 16).float())
+    assert torch.equal(batch.text, data["text"])
+    with pytest.raises(ValueError, match="empty condition"):
+        prepare(data, meta, 0, cfg, 42, torch.zeros(0, 5120))
+    cfg["train"]["sequence_packing"]["max_tokens_per_rank"] = 110
+    empty = torch.zeros(180, 5120)
+    cond = prepare(data, meta, 0, cfg, 42, empty_length=len(empty))
+    blank = prepare(data, meta, 0, cfg, 42, empty)
+    assert len(blank.text) == 180 and max(len(cond.x), len(blank.x)) <= 880
+    assert cond.start == blank.start and len(cond.ends) == len(blank.ends) < 3
+    assert cond.history == blank.history
+
+
+def test_condition_queries_cannot_read_media_or_future_conditions():
+    q, k, v = (torch.randn(9, 1, 16, requires_grad=True) for _ in range(3))
+    out = sink_attention(q, k, v, torch.zeros(1), [3, 6, 9], [1, 0, 1])
+    out[2].sum().backward(retain_graph=True)
+    assert not v.grad[:2].any() and not v.grad[3:].any()
+    v.grad.zero_()
+    out[8].sum().backward(retain_graph=True)
+    assert v.grad[2].abs().sum() > 0 and v.grad[8].abs().sum() > 0
+    assert not v.grad[:2].any() and not v.grad[3:8].any()
+    v.grad.zero_()
+    out[4].sum().backward()
+    assert not v.grad[6:].any() and v.grad[2].abs().sum() > 0

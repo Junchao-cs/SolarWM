@@ -76,7 +76,7 @@ def plan_clip_chunks(video_shape, audio_steps, metadata, policy):
     ), duration
 
 
-def select_window(data, meta, epoch, config):
+def select_window(data, meta, epoch, config, empty_length=0):
     video, audio, text = data["video"], data["audio"], data["text"]
     if (
         video.shape[0] != 48
@@ -96,11 +96,18 @@ def select_window(data, meta, epoch, config):
         "upgraded_df",
         (1, 1, 1),
     )
+
+    def text_cost(first, index):
+        current = max(empty_length, spec.text_lengths[index])
+        return (
+            current if index == first else current - max(empty_length, spec.text_lengths[index - 1])
+        )
+
     start, stop = req.choose(
         spec,
         *video.shape[-2:],
         starts=range(len(spec.video_ends)),
-        prompt_length=lambda first, i: spec.text_lengths[i],
+        prompt_length=text_cost,
     )
     return spec, duration, start, stop
 
@@ -129,13 +136,18 @@ class Batch:
     ends: list[int]
     history: int
     start: int
+    text_sizes: list[int]
 
 
-def prepare(data, meta, epoch, config, seed, empty=None):
+def prepare(data, meta, epoch, config, seed, empty=None, *, empty_length=0):
     """Use the same absolute media positions, noise and target split on all sequence ranks."""
     video, audio, text = data["video"], data["audio"], data["text"]
     _, frames, h, w = video.shape
-    spec, duration, start, stop = select_window(data, meta, epoch, config)
+    if empty is not None:
+        if empty.ndim != 2 or empty.shape[1] != text.shape[1] or not len(empty):
+            raise ValueError("invalid empty condition")
+        empty_length = len(empty)
+    spec, duration, start, stop = select_window(data, meta, epoch, config, empty_length)
     device = video.device
     train = config["train"]
     gen = torch.Generator(device=device).manual_seed(seed)
@@ -145,10 +157,13 @@ def prepare(data, meta, epoch, config, seed, empty=None):
     at = (torch.arange(len(audio), device=device) + 0.5) * duration / len(audio)
     parts, coords, mods, prompts, sigmas, ends = [], [], [], [], [], []
     total = 0
+    cursor = 0
     for i in range(start, stop):
         v0, a0 = (spec.video_ends[i - 1], spec.audio_ends[i - 1]) if i else (0, 0)
         v1, a1 = spec.video_ends[i], spec.audio_ends[i]
-        prompt = text[: spec.text_lengths[i]] if empty is None else empty
+        # A caption prefix is a cumulative limit in the original prompt.
+        # Causal attention already sees earlier text. Append each row once.
+        prompt = text[cursor : spec.text_lengths[i]] if empty is None else empty[cursor:]
         u = (
             torch.rand((), generator=gen, device=device).clamp_min(torch.finfo(torch.float32).eps)
             if i - start >= history
@@ -175,7 +190,8 @@ def prepare(data, meta, epoch, config, seed, empty=None):
             )
         )
         text_coords = _coords(torch.zeros(p, device=device), 1, 1, device, 2)
-        text_coords[:, 0] += torch.arange(p, device=device)
+        text_coords[:, 0] += cursor + torch.arange(p, device=device)
+        cursor += p
         coords.extend(
             (_coords(vt[v0:v1], h, w, device, 0), _coords(at[a0:a1], 1, 1, device, 1), text_coords)
         )
@@ -198,5 +214,15 @@ def prepare(data, meta, epoch, config, seed, empty=None):
     positions = torch.cat((positions, positions[:1].expand(pad, -1)))
     # Native sampling integrates from sigma=1 to 0, hence the velocity points towards noise.
     return Batch(
-        x, mod, time, positions, torch.cat(prompts), noise - clean, sigma, ends, history, start
+        x,
+        mod,
+        time,
+        positions,
+        torch.cat(prompts),
+        noise - clean,
+        sigma,
+        ends,
+        history,
+        start,
+        [len(p) for p in prompts],
     )

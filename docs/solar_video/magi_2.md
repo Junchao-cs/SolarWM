@@ -42,12 +42,16 @@ torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 Sequence and expert parallelism share eight ranks. DP shards each head-local
 model before weight materialization. Each replica samples one source per update.
+Layer checkpoint inputs use pinned host memory. Size host RAM for the
+residual streams of every local GPU. Routed experts are computed in tiles.
 Choose a token budget that fits at least a full chunk. A 5-second fixed grid is
 the default. Variable chunks use consecutive original cuts and configurable
 preferred durations. The first plane represents one frame, then four frames
 per latent. All media retain absolute times in the window. Each chunk sees
 the caption prefix through the current shot, clean prior chunks and any
-earlier noised chunks. Its future is masked. The first target is uniform
+earlier noised chunks. Text is appended only once, and condition queries
+can only read current and earlier text. The empty branch reserves its own
+text budget and shares the same media span. Its future is masked. The first target is uniform
 over the window, including index zero. SolarVideo upgraded DF supervises the entire
 noisy suffix. Each chunk draws one time shared by video and audio before
 applying the native shifts (7 and 3). Longer clips use the largest sequence of

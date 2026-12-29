@@ -27,6 +27,7 @@ def _empty(path):
         prompt = load_file(path)["text"].cuda()
         if (
             prompt.ndim != 2
+            or not len(prompt)
             or prompt.shape[1] != 5120
             or prompt.dtype != torch.bfloat16
             or not torch.isfinite(prompt).all()
@@ -120,7 +121,16 @@ def _checkpoint(folder, model, optimizer, step, signature):
         record = {"world": dist.get_world_size(), "step": step, "signature": signature}
         tmp = directory / f".complete-{rank}"
         tmp.write_text(json.dumps(record))
-        tmp.replace(directory / "COMPLETE.json")
+        # Every node-local filesystem needs a receipt. On shared storage
+        # converge on the first atomic publication without replacing it.
+        marker = directory / "COMPLETE.json"
+        try:
+            os.link(tmp, marker)
+        except FileExistsError:
+            if json.loads(marker.read_text()) != record:
+                raise ValueError("conflicting checkpoint receipts") from None
+        finally:
+            tmp.unlink()
     dist.barrier()
 
 
@@ -197,7 +207,7 @@ def run_training(config):
             step = index + 1
             optimizer.zero_grad(set_to_none=True)
             args = _sample(catalog, mesh, config, index)
-            batch = prepare(*args)
+            batch = prepare(*args, empty_length=len(empty) if empty is not None else 0)
             if index == start and not local:
                 print("window", batch.ends, "history", batch.history, flush=True)
             blank = (

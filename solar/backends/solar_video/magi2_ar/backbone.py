@@ -114,6 +114,10 @@ class Backbone(nn.Module):
                 _load_slice(root / filename, key, tensor, state[name].dtype, mesh, owners[filename])
             return unit
 
+        if not any(k.endswith(".router.weight") for k in index) or not any(
+            expert_key(k) for k in index
+        ):
+            raise ValueError("expected native MAGI-2 routers and experts")
         self.pre = materialize(core.pre_adapter, "pre_adapter")
         self.post = materialize(core.post_adapter, "post_adapter")
         self.pre.rope.reset_buffers()
@@ -135,6 +139,7 @@ class Backbone(nn.Module):
         lo, hi = shard_span(len(batch.x), self.sp, self.rank)
         mod = batch.mod[lo:hi]
         ctx = ForwardContext(mod, batch.ends[-1])
+        ctx.text_sizes = batch.text_sizes
         ctx.ends, ctx.sp, ctx.group, ctx.rank = batch.ends, self.sp, self.group, self.rank
         start = int((batch.mod[:lo] == TEXT).sum())
         text = batch.text[start : start + ctx.sizes[TEXT]]
@@ -167,7 +172,7 @@ def synchronize_gradients(model, clip):
         if not expert and grad.numel():
             dist.all_reduce(grad, group=model.group)
         if expert or model.rank == 0:
-            sq = grad.norm().double().square()
+            sq = torch.linalg.vector_norm(grad, dtype=torch.float64).square()
             norm[0].add_(sq)
             if expert:
                 norm[1].add_(sq)

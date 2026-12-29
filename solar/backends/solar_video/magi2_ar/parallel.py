@@ -31,7 +31,7 @@ class _Exchange(torch.autograd.Function):
         return _Exchange.apply(grad.contiguous(), ctx.group, not ctx.to_heads), None, None
 
 
-def sink_attention(q, k, v, sinks, ends):
+def sink_attention(q, k, v, sinks, ends, text_sizes=None):
     """One extra zero-value key adds each trainable sink to the softmax denominator."""
     d = q.size(-1)
     # Keep the original scaling after adding a constant query feature.
@@ -47,18 +47,32 @@ def sink_attention(q, k, v, sinks, ends):
     extra = F.pad(sinks[:, None].to(q.dtype), (d, width - 1))[None]
     keys = torch.cat((extra, keys))
     values = F.pad(values, (0, 0, 0, 0, 1, 0))
-    lo = 0
-    pieces = []
-    for end in ends:
-        if not lo < end <= len(q):
-            raise ValueError("invalid causal block")
+
+    def attend(start, stop, key, value):
         out = F.scaled_dot_product_attention(
-            queries[lo:end].transpose(0, 1)[None],
-            keys[: end + 1].transpose(0, 1)[None],
-            values[: end + 1].transpose(0, 1)[None],
+            queries[start:stop].transpose(0, 1)[None],
+            key.transpose(0, 1)[None],
+            value.transpose(0, 1)[None],
             scale=d**-0.5,
         )
-        pieces.append(out[0].transpose(0, 1)[..., :d])
+        return out[0].transpose(0, 1)[..., :d]
+
+    # The first key is the sink. Condition queries read only conditions
+    # available by their chunk, as in the SolarVideo lower triangular mask.
+    lo = 0
+    pieces = []
+    text_keys, text_values = [keys[:1]], [values[:1]]
+    if text_sizes is None:
+        text_sizes = [0] * len(ends)
+    for end, count in zip(ends, text_sizes, strict=True):
+        if not lo < end <= len(q) or not 0 <= count < end - lo:
+            raise ValueError("invalid causal block")
+        middle = end - count
+        pieces.append(attend(lo, middle, keys[: end + 1], values[: end + 1]))
+        if count:
+            text_keys.append(keys[middle + 1 : end + 1])
+            text_values.append(values[middle + 1 : end + 1])
+            pieces.append(attend(middle, end, torch.cat(text_keys), torch.cat(text_values)))
         lo = end
     return F.pad(torch.cat(pieces), (0, 0, 0, 0, 0, len(q) - lo))
 
@@ -79,7 +93,9 @@ def _attention(self, x, rope, ctx):
     rows = rows.reshape(len(rows), g // ctx.sp, h // g + 2, d)
     query = rows[:, :, :-2].flatten(1, 2)
     sinks = self.sinks.chunk(ctx.sp)[ctx.rank]
-    y = sink_attention(query, rows[:, :, -2], rows[:, :, -1], sinks, ctx.ends)
+    y = sink_attention(
+        query, rows[:, :, -2], rows[:, :, -1], sinks, ctx.ends, getattr(ctx, "text_sizes", None)
+    )
     local = _Exchange.apply(y.contiguous(), ctx.group, False)
     result = local[ctx.perm].float() * gate.unsqueeze(-1)
     return self.linear_proj(result.flatten(1).to(x.dtype), ctx.sizes)
