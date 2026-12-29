@@ -1,0 +1,65 @@
+# MAGI-2 joint audio and video training
+
+This experimental Stage 1 backend trains all transformer parameters, including the
+routers, routed and shared experts, attention sinks and adapters. It expects
+preencoded media. The VAEs and text encoder are outside the optimizer. It uses
+the existing SolarVideo training CLI and rotating window sampler.
+
+## Inputs
+
+Install SolarWM and provide the [MAGI-2 source](https://github.com/SandAI-org/MAGI-2)
+on PYTHONPATH, with its dependencies, model architecture JSON and unmodified
+sharded safetensors checkpoint. The adapter targets the native implementation
+at revision `7d76568cc97cae2c9788b4173a9a31cbf7e2f91c`. Obtain weights and source
+separately under their respective terms. CUDA, NCCL, PyTorch with FSDP2 and
+differentiable grouped matrix multiplication, and FlashAttention are required.
+
+The dataset root contains a complete `magi2-raw-v1` READY.json, split-v1.json
+and samples.jsonl.gz with checksums. Each sample indexes a pair of TAR members,
+`<id>.magi2.safetensors` and `<id>.json`, with payload offsets, lengths and
+SHA-256 digests. Only the training partition is sampled. The latent contract is
+BF16 video [48,T,H,W], audio [A,64] and causal text features [N,5120] from
+layer 61. Each shot_tokens entry gives the start and end in seconds and the
+first token index. Also supply the native empty-prompt embedding as the
+`text` tensor in a separate safetensors file. It can be generated once by
+passing an empty string and an empty list of references to JointTextEncoder.encode.
+
+## Launch
+
+Set the model and dataset paths in the recipe or override them with
+`--set`. All ranks must see the same index. Each data-parallel replica needs
+the checkpoint files at its zero-based positions in the sorted list of
+unique filenames, strided by DP size. A shared, complete directory works too.
+Set the torchrun rendezvous variables for each node before launching.
+
+```bash
+torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  -m solar train \
+  --config configs/solar_video_audio/magi_2/stage1-varlen-ar-inversecfg-audio-fullparam-sp8.yaml \
+  --set distributed.world_size="$((NNODES * 8))"
+```
+
+Sequence and expert parallelism share eight ranks. DP shards each head-local
+model before weight materialization. Each replica samples one source per update.
+Choose a token budget that fits at least a full chunk. A 4-second fixed grid is
+the default. Variable chunks use consecutive original cuts and configurable
+preferred durations. The first plane represents one frame, then four frames
+per latent. All media retain absolute times in the window. Each chunk sees
+the caption prefix through the current shot, clean prior chunks and any
+earlier noised chunks. Its future is masked. The first target is uniform
+over the window, including index zero.
+
+The velocity target is noise minus clean data. Inverse guidance uses scale
+two for both modalities above their shifted noise threshold, with a detached
+empty branch and identical media noise. Each loss is normalized by the
+supervised rows across the whole window before summing SP gradients.
+
+Checkpoints store FP32 parameter and Adam shards by global rank. Resume only
+with the same world, shard placement, configuration and dataset fingerprint.
+Point `checkpoint.resume` at a completed step and select a fresh output
+directory. The data cursor, per-sample randomness and learning rate follow
+the restored step. Persist every rank's files when using node-local storage.
+Validate a full optimizer update, checkpoint replay, memory headroom and
+generation quality on the target hardware before relying on a long run.
+This recipe does not provide a sampling pipeline or camera control.

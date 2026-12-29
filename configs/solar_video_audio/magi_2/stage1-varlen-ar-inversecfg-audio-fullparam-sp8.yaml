@@ -1,0 +1,57 @@
+schema: solarwm.run.v1
+action: train
+name: solar_video-magi2-stage1-varlen-ar-inversecfg-audio-fullparam-sp8
+model:
+  family: solar_video
+  architecture: magi2
+  checkpoint_path: models/magi2
+  architecture_config: models/magi2/magi2.json
+  training_mode: full
+  torch_dtype: bfloat16
+data:
+  input_mode: preencoded
+  format: webdataset
+  index_root: data/magi2
+  empty_text_path: data/magi2/empty.safetensors
+  variable_length: true
+  shot_mode: multi
+  window_sampling: rotate
+  chunking:
+    mode: fixed
+    duration_sec: 4.0
+    min_duration_sec: 10.0
+    max_duration_sec: 15.0
+  seed: 42
+distributed:
+  world_size: 128
+  sequence_parallel_size: 8
+  expert_parallel_size: 8
+train:
+  stage: stage1
+  causal_mode: teacher_forcing
+  objective: flow_matching
+  micro_batch_size: 1
+  gradient_accumulation_steps: 1
+  global_batch_size: auto
+  max_steps: 1000
+  max_tokens_per_rank: 12800
+  video_shift: 7.0
+  video_weight: 0.7
+  audio_shift: 3.0
+  inverse_cfg:
+    enabled: true
+    scale: 2.0
+    audio_scale: 2.0
+    sigma_min: 0.15
+  optimizer:
+    learning_rate: 1.0e-5
+    warmup_steps: 300
+    betas: [0.9, 0.99]
+    epsilon: 1.0e-8
+    weight_decay: 0.01
+    gradient_clip: 1.0
+checkpoint:
+  interval: 500
+  resume: null
+runtime:
+  output_dir: outputs/magi2-ar

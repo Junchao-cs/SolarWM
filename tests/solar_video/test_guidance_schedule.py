@@ -116,3 +116,83 @@ def test_stage0p5_mixed_segmented_packing_matches_separate_losses(drop_prob: flo
     assert core.packed_layout([(tags, 7, 37, True, specs[0])]) is not core.packed_layout(
         [(tags, 7, 37, True, shifted)]
     )
+
+
+def test_inverse_cfg_config_and_stage1_schedule_validation() -> None:
+    """Check schedule parsing, null audio scale and invalid numeric fields."""
+    import copy
+
+    import yaml
+
+    from solar.backends.solar_video.config import validate_config
+    from solar.backends.solar_video.training import Stage1Core
+    from solar.backends.solar_video.training.trainer import _build_stage_core
+    from solar.errors import ConfigurationError
+    from tests.solar_video.recipes import H3_RECIPES
+
+    model, _ = _make_fp32_stage0p5_model()
+    silence = torch.zeros(2, 32, 263)
+
+    # Stage1Core must reject invalid schedule at init and normalize casing/whitespace like Stage0p5:
+    with pytest.raises(ValueError, match="schedule"):
+        Stage1Core(
+            model,
+            silence,
+            torch.device("cpu"),
+            {
+                "stage": "stage1",
+                "inverse_cfg": {"enabled": True, "schedule": "bogus", "scale": 3.5},
+            },
+            latent_height=4,
+            latent_width=4,
+        )
+    core = Stage1Core(
+        model,
+        silence,
+        torch.device("cpu"),
+        {
+            "stage": "stage1",
+            "inverse_cfg": {
+                "enabled": True,
+                "schedule": " SIGMA ",
+                "scale": 3.5,
+                "audio_scale": None,
+            },
+        },
+        latent_height=4,
+        latent_width=4,
+    )
+    assert core.inverse_cfg_schedule == "sigma"
+    assert core.inverse_cfg_audio_scale == 3.5
+
+    # Config validation and Stage 0.5 must inherit an omitted audio scale
+    # and reject booleans / non-numeric values with ConfigurationError:
+    base_cfg = yaml.safe_load(
+        (H3_RECIPES / "stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    cfg_null_audio = copy.deepcopy(base_cfg)
+    cfg_null_audio["train"]["inverse_cfg"]["audio_scale"] = None
+    validate_config(cfg_null_audio)
+    built = _build_stage_core(
+        cfg_null_audio,
+        model=model,
+        silence=silence,
+        device=torch.device("cpu"),
+        uncond_cache=(torch.zeros(1, 32), torch.ones(1, dtype=torch.long)),
+    )
+    assert built.inverse_cfg_audio_scale == float(cfg_null_audio["train"]["inverse_cfg"]["scale"])
+
+    for field, bad_val in (
+        ("audio_scale", True),
+        ("audio_scale", "bad"),
+        ("sigma_min", False),
+        ("sigma_min", None),
+        ("drop_text_prob", False),
+        ("drop_text_prob", "bad"),
+    ):
+        bad_cfg = copy.deepcopy(base_cfg)
+        bad_cfg["train"]["inverse_cfg"][field] = bad_val
+        with pytest.raises(ConfigurationError):
+            validate_config(bad_cfg)

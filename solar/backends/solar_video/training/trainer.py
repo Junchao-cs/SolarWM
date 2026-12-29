@@ -163,7 +163,7 @@ def _build_stage_core(
             inverse_cfg_enabled=bool(inv_cfg.get("enabled", False)),
             inverse_cfg_scale=float(inv_cfg.get("scale", 3.5)),
             inverse_cfg_audio_scale=(
-                float(inv_cfg["audio_scale"]) if "audio_scale" in inv_cfg else None
+                float(inv_cfg["audio_scale"]) if inv_cfg.get("audio_scale") is not None else None
             ),
             inverse_cfg_schedule=str(inv_cfg.get("schedule", "constant")),
             inverse_cfg_sigma_min=float(inv_cfg.get("sigma_min", 0.15)),

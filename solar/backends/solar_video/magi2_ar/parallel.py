@@ -1,0 +1,154 @@
+"""Differentiable head exchange, block attention and routed experts for MAGI-2."""
+
+from __future__ import annotations
+
+import math
+from types import MethodType
+
+import torch
+import torch.distributed as dist
+from torch.nn import functional as F
+
+
+class _Exchange(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, value, group, to_heads):
+        ctx.group, ctx.to_heads = group, to_heads
+        n = dist.get_world_size(group)
+        if to_heads:
+            local = value.reshape(len(value), n, -1, value.size(-1)).transpose(0, 1).contiguous()
+        else:
+            local = value.view(n, -1, *value.shape[1:]).contiguous()
+        result = torch.empty_like(local)
+        dist.all_to_all_single(result, local, group=group)
+        if to_heads:
+            return result.flatten(0, 1)
+        return result.transpose(0, 1).flatten(1, 2)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _Exchange.apply(grad.contiguous(), ctx.group, not ctx.to_heads), None, None
+
+
+def sink_attention(q, k, v, sinks, ends):
+    """One extra zero-value key adds each trainable sink to the softmax denominator."""
+    d = q.size(-1)
+    # Keep the original scaling after adding a constant query feature.
+    # The extra key has logit sink[h] for every query of head h.
+    width = 8
+    queries = F.pad(q, (0, width), value=0)
+    queries[..., d] = math.sqrt(d)
+    keys = F.pad(k, (0, width))
+    values = F.pad(v, (0, width))
+    ratio = q.size(1) // k.size(1)
+    keys = keys.repeat_interleave(ratio, 1)
+    values = values.repeat_interleave(ratio, 1)
+    extra = F.pad(sinks[:, None].to(q.dtype), (d, width - 1))[None]
+    keys = torch.cat((extra, keys))
+    values = F.pad(values, (0, 0, 0, 0, 1, 0))
+    lo = 0
+    pieces = []
+    for end in ends:
+        if not lo < end <= len(q):
+            raise ValueError("invalid causal block")
+        out = F.scaled_dot_product_attention(
+            queries[lo:end].transpose(0, 1)[None],
+            keys[: end + 1].transpose(0, 1)[None],
+            values[: end + 1].transpose(0, 1)[None],
+            scale=d**-0.5,
+        )
+        pieces.append(out[0].transpose(0, 1)[..., :d])
+        lo = end
+    return F.pad(torch.cat(pieces), (0, 0, 0, 0, 0, len(q) - lo))
+
+
+def _attention(self, x, rope, ctx):
+    from inference.model.magi2 import apply_rope
+
+    s, h, g, d = len(x), self.num_heads_q, self.num_heads_kv, self.head_dim
+    x = self.pre_norm(x, ctx.sizes)
+    gate = self.linear_g(x.float(), ctx.sizes).sigmoid()
+    q, k, v = self.linear_qkv(x, ctx.sizes).split([self.q_size, self.kv_size, self.kv_size], 1)
+    q = apply_rope(self.q_norm(q.reshape(s, h, d), ctx.sizes)[ctx.inv_perm], rope)
+    k = apply_rope(self.k_norm(k.reshape(s, g, d), ctx.sizes)[ctx.inv_perm], rope)
+    v = v.reshape(s, g, d)[ctx.inv_perm]
+    # Exchange Q/K/V together to keep backward collectives in the same order on every rank.
+    packed = torch.cat((q.view(s, g, h // g, d), k.unsqueeze(2), v.unsqueeze(2)), dim=2)
+    rows = _Exchange.apply(packed.flatten(1, 2), ctx.group, True)
+    rows = rows.reshape(len(rows), g // ctx.sp, h // g + 2, d)
+    query = rows[:, :, :-2].flatten(1, 2)
+    sinks = self.sinks.chunk(ctx.sp)[ctx.rank]
+    y = sink_attention(query, rows[:, :, -2], rows[:, :, -1], sinks, ctx.ends)
+    local = _Exchange.apply(y.contiguous(), ctx.group, False)
+    result = local[ctx.perm].float() * gate.unsqueeze(-1)
+    return self.linear_proj(result.flatten(1).to(x.dtype), ctx.sizes)
+
+
+def _linear(self, x, sizes=None):
+    if self.num_modality == 1:
+        return F.linear(x, self.weight)
+    # Upstream inference uses out= which disables autograd.
+    parts = self.weight.view(self.num_modality, self.out_features, self.in_features)
+    return torch.cat(
+        [F.linear(rows, weight) for rows, weight in zip(x.split(sizes), parts, strict=True)]
+    )
+
+
+def expert_layout(ids, experts, alignment=8):
+    """Map real routes to aligned grouped GEMM rows, leaving holes for padding."""
+    flat = ids.flatten()
+    counts = torch.bincount(flat, minlength=experts)
+    sizes = (counts + alignment - 1) // alignment * alignment
+    before = (sizes - counts).cumsum(0) - (sizes - counts)
+    order = flat.argsort(stable=True)
+    slots = torch.arange(len(flat), device=ids.device) + before[flat[order]]
+    inverse = torch.empty_like(order).scatter_(0, order, slots)
+    return order, slots, inverse, sizes.cumsum(0, dtype=torch.int32)
+
+
+def expert_forward(x, probs, ids, up, down, activation):
+    order, slots, inverse, ends = expert_layout(ids, len(up))
+    padded = x.new_zeros((int(ends[-1]), x.size(-1)))
+    padded = padded.index_copy_(0, slots, x.index_select(0, order // ids.size(-1)))
+    hidden = torch._grouped_mm(padded, up.transpose(1, 2), offs=ends)
+    hidden = activation(hidden).to(x.dtype)
+    rows = torch._grouped_mm(hidden, down.transpose(1, 2), offs=ends)
+    real = rows.index_select(0, inverse).view(len(x), -1, x.size(-1))
+    return (real.float() * probs.unsqueeze(-1)).sum(1).to(x.dtype)
+
+
+def _experts(self, x):
+    from inference.model.magi2 import swiglu7
+    from torch.utils.checkpoint import checkpoint
+
+    seq = x.reshape(len(x), self.num_heads, self.d_head)
+    heads = _Exchange.apply(seq, self.seq_group, True)
+    scores, indices = self._route(heads)
+    result = []
+    for h in range(self.local_heads):
+        rows = slice(h * self.num_experts, (h + 1) * self.num_experts)
+        # Recompute only one head's expanded top-k intermediates at a time.
+        out = checkpoint(
+            expert_forward,
+            heads[:, h],
+            scores[h],
+            indices[h],
+            self.W_gate_up[rows],
+            self.W_down[rows],
+            swiglu7,
+            use_reentrant=False,
+            preserve_rng_state=False,
+        )
+        result.append(out)
+    return _Exchange.apply(torch.stack(result, 1), self.seq_group, False).flatten(1)
+
+
+def adapt_model(model, native, group):
+    for module in model.modules():
+        if isinstance(module, native.GroupedLinear):
+            module.forward = MethodType(_linear, module)
+        elif isinstance(module, native.Attention):
+            module.forward = MethodType(_attention, module)
+        elif isinstance(module, native.MultiHeadMoE):
+            module.seq_group = group
+            module.forward = MethodType(_experts, module)

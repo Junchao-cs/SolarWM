@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from solar.errors import DataContractError
@@ -106,7 +106,9 @@ class WindowRequest:
             self.tokens(SegmentSpec((v,), (a,), has_anchor=False), 1, height, width) - 1
             for v, a in zip(spec.video_sizes, spec.audio_sizes, strict=True)
         ]
-        anchor = self.tokens(spec, 1, height, width) - 1 - sum(media_sizes)
+        anchor = (
+            self.tokens(replace(spec, text_lengths=()), 1, height, width) - 1 - sum(media_sizes)
+        )
         candidates: list[tuple[int, int]] = []
         for start in starts:
             end = start

@@ -214,3 +214,55 @@ def test_count_native_tokens_without_model_forward():
             len("<Picture 1>: room") + 6 + 2
         )
     assert sizes == [(6, 4)]
+
+
+def test_window_choose_ignores_prepopulated_text_lengths_and_handles_missing_meta(tmp_path) -> None:
+    """WindowRequest.choose must not double-count spec.text_lengths into anchor cost."""
+    from solar.backends.solar_video.data import IndexRow, PreencodedStream, write_index
+    from solar.backends.solar_video.modeling.layout import SegmentSpec
+
+    # Stage 1 causal tokens for 2 segments (10+10 video latents @4x4 -> 80 rows, 50+50 audio -> 200)
+    # plus 4-token anchor + 10 text tokens = 294 <= 300; pre-populated text_lengths=(100, 100)
+    # must not inflate anchor cost by +199 tokens.
+    req = WindowRequest(17, "clip", 0, 300, "stage1", "upgraded_df", (1, 2, 2))
+    spec = SegmentSpec((10, 20), (50, 100), text_lengths=(100, 100), has_anchor=True)
+    assert req.choose(spec, 4, 4, starts=(0, 1), prompt_length=lambda _f, _i: 5) == (0, 2)
+
+    # Condition-only rows may have no metadata.
+    import io
+    import tarfile
+
+    from safetensors.torch import save as save_safetensors
+
+    tar_path = tmp_path / "cond_only.tar"
+    raw = save_safetensors(
+        {
+            "first_frame": torch.zeros(64, 64, 3, dtype=torch.uint8),
+            "anchor_latents": torch.zeros(24, 1, 4, 4, dtype=torch.bfloat16),
+        }
+    )
+    with tarfile.open(tar_path, "w") as tf:
+        info = tarfile.TarInfo(name="row0.safetensors")
+        info.size = len(raw)
+        tf.addfile(info, io.BytesIO(raw))
+    write_index(tmp_path / "test.jsonl", [IndexRow("s0", "cond_only.tar", "row0")])
+    stream = PreencodedStream(
+        {
+            "transport": {"kind": "local", "root": str(tmp_path)},
+            "index_root": str(tmp_path),
+            "test_index": "test.jsonl",
+            "text_encoding": "online",
+            "latent_height": 4,
+            "latent_width": 4,
+            "encoded_latents": 7,
+        },
+        split="test",
+        allow_condition_only=True,
+        text_encoder=_Encoder(),
+    )
+    try:
+        # Missing caption raises DataContractError (not AttributeError on meta=None).
+        with pytest.raises(DataContractError, match="caption"):
+            stream.read_row(stream.rows[0])
+    finally:
+        stream.close()

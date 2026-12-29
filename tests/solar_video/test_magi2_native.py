@@ -1,0 +1,119 @@
+"""Training invariants independent of the optional upstream and accelerator."""
+
+from pathlib import Path
+
+import pytest
+import torch
+
+from solar.backends.solar_video import SolarVideoBackend
+from solar.backends.solar_video.magi2_ar.backbone import shard_span
+from solar.backends.solar_video.magi2_ar.objective import local_losses
+from solar.backends.solar_video.magi2_ar.packing import prepare, select_window
+from solar.backends.solar_video.magi2_ar.parallel import expert_layout, sink_attention
+from solar.config.loader import load_config
+from solar.errors import ConfigurationError
+
+
+def example():
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "configs/solar_video_audio/magi_2/stage1-varlen-ar-inversecfg-audio-fullparam-sp8.yaml"
+    )
+    cfg = load_config(path, ["distributed.world_size=24"]).values
+    meta = {
+        "shot_tokens": [[0.0, 4.0, 2], [4.0, 8.0, 6], [8.0, 12.0, 10]],
+        "prompt_tokens": 14,
+        "source_sha256": "example",
+    }
+    data = {
+        "video": torch.ones((48, 76, 2, 2)),
+        "audio": torch.ones((518, 64)),
+        "text": torch.ones((14, 5120)),
+    }
+    return data, meta, cfg
+
+
+def test_magi2_config_uses_sp_once():
+    _, _, cfg = example()
+    assert cfg["train"]["global_batch_size"] == 3
+    backend = SolarVideoBackend()
+    backend.validate_config(cfg)
+    cfg["distributed"]["expert_parallel_size"] = 16
+    with pytest.raises(ConfigurationError):
+        backend.validate_config(cfg)
+
+
+def test_native_direction_padding_and_prompt_alignment():
+    data, meta, cfg = example()
+    b = prepare(data, meta, 0, cfg, 42)
+    blank = prepare(data, meta, 0, cfg, 42, torch.zeros((1, 5120)))
+    assert b.history == blank.history and len(b.ends) == 3
+
+    def media(x):
+        return (x.mod != 2) & (torch.arange(len(x.x)) < x.ends[-1])
+
+    torch.testing.assert_close(b.x[media(b)], blank.x[media(blank)])
+    torch.testing.assert_close(b.coords[media(b)], blank.coords[media(blank)])
+    torch.testing.assert_close(b.target[media(b)], blank.target[media(blank)])
+    assert len(b.x) % 8 == 0
+    assert not b.sigma[b.ends[-1] :].any()
+    # A unit clean latent must be recovered by the native descending-sigma Euler update.
+    recovered = b.x - b.sigma[:, None] * b.target
+    torch.testing.assert_close(recovered[media(b), :48], torch.ones_like(recovered[media(b), :48]))
+    assert (b.mod[: b.ends[0]] == 2).sum() == 6
+    assert 0 in {prepare(data, meta, 0, cfg, k).history for k in range(5)}
+
+
+def test_rotating_windows_and_variable_cuts():
+    data, meta, cfg = example()
+    cfg["train"]["max_tokens_per_rank"] = 40
+    assert {select_window(data, meta, k, cfg)[2] for k in range(3)} == {0, 1, 2}
+    cfg["train"]["max_tokens_per_rank"] = 200
+    cfg["data"]["chunking"].update(mode="variable", min_duration_sec=3.0, max_duration_sec=5.0)
+    spec, _, _, _ = select_window(data, meta, 0, cfg)
+    assert spec.video_ends == (26, 51, 76)
+    assert spec.text_lengths == (6, 10, 14)
+
+
+def test_sp_partial_losses_and_unconditional_stop_gradient():
+    data, meta, cfg = example()
+    batch = prepare(data, meta, 0, cfg, 12)
+    x = torch.randn_like(batch.x, requires_grad=True)
+    y = torch.randn_like(x, requires_grad=True)
+    options = cfg["train"]["inverse_cfg"]
+    whole = local_losses(x, y, batch, 0, options)
+    parts = sum(
+        local_losses(a, b, batch, i, options)
+        for i, (a, b) in enumerate(zip(x.chunk(8), y.chunk(8), strict=True))
+    )
+    torch.testing.assert_close(whole, parts)
+    parts.sum().backward()
+    assert y.grad is None and x.grad.abs().sum() > 0
+    assert not x.grad[batch.sigma == 0].any()
+
+
+def test_sink_and_future_isolation():
+    q = torch.randn(7, 2, 16, requires_grad=True)
+    k = torch.randn(7, 1, 16, requires_grad=True)
+    v = torch.randn_like(k, requires_grad=True)
+    s = torch.randn(2, requires_grad=True)
+    y = sink_attention(q, k, v, s, [3, 6])
+    dot = torch.einsum("thd,shd->ths", q[:3], k[:3]) / 4
+    weights = torch.cat((dot, s[None, :, None].expand(3, -1, -1)), dim=-1).softmax(-1)
+    ref = torch.einsum("ths,shd->thd", weights[:, :, :3], v[:3])
+    torch.testing.assert_close(y[:3], ref)
+    assert not y[6].any()
+    y[:3].square().sum().backward()
+    assert not k.grad[3:].any() and not v.grad[3:].any() and s.grad.abs().sum() > 0
+
+
+def test_routing_and_uneven_shards():
+    ids = torch.tensor([[3, 0], [1, 0], [3, 0], [0, 1]])
+    order, slots, inverse, ends = expert_layout(ids, 4)
+    assert (ends % 8 == 0).all()
+    buf = torch.zeros(int(ends[-1]), dtype=torch.long)
+    buf[slots] = order
+    assert torch.equal(buf[inverse], torch.arange(ids.numel()))
+    for rows in (2, 16, 64, 512, 4096):
+        spans = [shard_span(rows, 19, i) for i in range(19)]
+        assert [j for a, b in spans for j in range(a, b)] == list(range(rows))

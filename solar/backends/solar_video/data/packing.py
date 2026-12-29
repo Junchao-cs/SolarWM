@@ -364,6 +364,7 @@ class PackedPreencodedStream:
                 self.latent_width,
                 forcing_mode=self.forcing_mode,
                 sampled_chunk=cand_chk,
+                segments=sample.causal_segments(k),
                 patch_size=self.patch_size,
             )
             if cand_tok <= budget:

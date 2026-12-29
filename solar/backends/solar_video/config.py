@@ -221,13 +221,23 @@ def _validate_inverse_cfg(inv_cfg: Any, *, stage: str, objective: str) -> bool:
     scale = _finite_float(inv_cfg, "scale", "train.inverse_cfg")
     if scale <= 1.0:
         raise ConfigurationError("train.inverse_cfg.scale must be > 1.0 when enabled")
-    audio_scale = float(inv_cfg.get("audio_scale", scale))
-    if not math.isfinite(audio_scale) or audio_scale < 1.0:
+    audio_scale = (
+        scale
+        if inv_cfg.get("audio_scale") is None
+        else _finite_float(inv_cfg, "audio_scale", "train.inverse_cfg")
+    )
+    if audio_scale < 1.0:
         raise ConfigurationError("train.inverse_cfg.audio_scale must be finite and >= 1.0")
-    sigma_min = float(inv_cfg.get("sigma_min", 0.15))
+    sigma_min = (
+        _finite_float(inv_cfg, "sigma_min", "train.inverse_cfg") if "sigma_min" in inv_cfg else 0.15
+    )
     if not (0.0 <= sigma_min < 1.0):
         raise ConfigurationError("train.inverse_cfg.sigma_min must lie in [0, 1)")
-    drop_prob = float(inv_cfg.get("drop_text_prob", 0.0))
+    drop_prob = (
+        _finite_float(inv_cfg, "drop_text_prob", "train.inverse_cfg")
+        if "drop_text_prob" in inv_cfg
+        else 0.0
+    )
     if not (0.0 <= drop_prob < 1.0):
         raise ConfigurationError("train.inverse_cfg.drop_text_prob must lie in [0, 1)")
     mode = str(inv_cfg.get("uncond_mode", "image_only")).strip().lower()

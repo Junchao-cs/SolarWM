@@ -190,8 +190,16 @@ class Stage1Core:
         inv_raw = train_cfg.get("inverse_cfg") or {}
         self.inverse_cfg_enabled = bool(inv_raw.get("enabled", False))
         self.inverse_cfg_scale = float(inv_raw.get("scale", 3.5))
-        self.inverse_cfg_audio_scale = float(inv_raw.get("audio_scale", self.inverse_cfg_scale))
-        self.inverse_cfg_schedule = str(inv_raw.get("schedule", "constant"))
+        raw_audio_scale = inv_raw.get("audio_scale")
+        self.inverse_cfg_audio_scale = (
+            self.inverse_cfg_scale if raw_audio_scale is None else float(raw_audio_scale)
+        )
+        raw_schedule = inv_raw.get("schedule", "constant")
+        if not isinstance(raw_schedule, str):
+            raise ValueError(f"unsupported inverse CFG schedule {raw_schedule!r}")
+        self.inverse_cfg_schedule = raw_schedule.strip().lower()
+        if self.inverse_cfg_schedule not in {"constant", "sigma"}:
+            raise ValueError(f"unsupported inverse CFG schedule {raw_schedule!r}")
         self.inverse_cfg_sigma_min = float(inv_raw.get("sigma_min", 0.15))
         self.inverse_cfg_drop_text_prob = float(inv_raw.get("drop_text_prob", 0.0))
         self.inverse_cfg_uncond_mode = str(inv_raw.get("uncond_mode", "image_only")).lower()

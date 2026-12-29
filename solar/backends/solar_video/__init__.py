@@ -14,10 +14,18 @@ class SolarVideoBackend:
     family = "solar_video"
 
     def validate_config(self, config: Mapping[str, Any]) -> None:
+        if config.get("model", {}).get("architecture") == "magi2":
+            from .magi2_ar.config import validate
+
+            validate(config)
+            return
         validate_config(config)
 
     def train(self, config: Mapping[str, Any]) -> int:
-        from .training import run_training
+        if config.get("model", {}).get("architecture") == "magi2":
+            from .magi2_ar.trainer import run_training
+        else:
+            from .training import run_training
 
         run_training(config)
         return 0

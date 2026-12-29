@@ -215,7 +215,11 @@ class PreencodedStream:
             num_latents = (
                 int(target.shape[-3])
                 if target is not None
-                else (row.encoded_latents or meta.get("encoded_latents") or self.encoded_latents)
+                else (
+                    row.encoded_latents
+                    or (meta or {}).get("encoded_latents")
+                    or self.encoded_latents
+                )
             )
             window = None
             if self._windows and visit is not None:

@@ -540,3 +540,127 @@ def test_per_dp_stream_checkpoint_and_cross_dp_resume(tmp_path: Path) -> None:
     batch_cross = resumed_cross.next()
     assert batch_cross.num_samples >= 1
     resumed_cross.close()
+
+
+@pytest.mark.parametrize("forcing_mode", ["upgraded_df", "single_chunk_tf", "parallel_tf"])
+def test_stage1_crop_chunks_preencoded_t2va_accounting_and_resume(forcing_mode: str) -> None:
+    """Crop preencoded T2VA without anchor tokens and replay the same batch."""
+    from solar.backends.solar_video.data import compute_sample_causal_tokens
+    from solar.backends.solar_video.training import Stage1Core
+
+    gen = torch.Generator().manual_seed(909)
+    t2va_3chunks = PreencodedSample(
+        sample_id="t2va_preencoded_17lat",
+        prompt_embeds=torch.randn((3, 32), generator=gen, dtype=torch.bfloat16),
+        text_token_tags=torch.ones((3,), dtype=torch.long),
+        anchor_latents=None,
+        target_latents=torch.randn((24, 17, 4, 4), generator=gen, dtype=torch.bfloat16),
+        has_audio=True,
+        audio_latents=torch.randn((2, 32, 93), generator=gen, dtype=torch.bfloat16),
+        audio_valid_fraction=torch.ones((93,), dtype=torch.float32),
+        cond_mode="t2va",
+    )
+
+    class _ReplayStream:
+        def __init__(self, sample: PreencodedSample) -> None:
+            self.sample = sample
+            self.draws = 0
+
+        def next_with_locator(self) -> tuple[dict[str, Any], PreencodedSample]:
+            self.draws += 1
+            loc = {
+                "sample_id": self.sample.sample_id,
+                "shard": "train-00000.tar",
+                "key": self.sample.sample_id,
+                "cond_mode": self.sample.cond_mode,
+            }
+            return loc, self.sample
+
+        def read_from_locator(self, locator: dict[str, Any]) -> PreencodedSample:
+            assert locator["cond_mode"] == "t2va"
+            return self.sample
+
+        def state_dict(self) -> dict[str, Any]:
+            return {"draws": self.draws}
+
+        def load_state_dict(self, state: dict[str, Any]) -> None:
+            self.draws = int(state["draws"])
+
+        def close(self) -> None:
+            pass
+
+    # Exact 2-chunk T2VA cost (without phantom 4-token anchor):
+    # upgraded_df / single_chunk_tf (chunk=1): 3 + 10*4 + 2*56 = 155 (with phantom anchor: 159)
+    # parallel_tf: 3 + 2*(10*4 + 2*56) = 307 (with phantom anchor: 311)
+    expected_2chunk = 307 if forcing_mode == "parallel_tf" else 155
+    # 1. Tight budget strictly between true T2VA cost and phantom-anchor cost must keep 2 chunks:
+    tight = PackedPreencodedStream(
+        _ReplayStream(t2va_3chunks),
+        token_budget=expected_2chunk + 1,
+        latent_height=4,
+        latent_width=4,
+        stage="stage1",
+        forcing_mode=forcing_mode,
+        packing_buffer_size=2,
+        max_samples_per_pack=1,
+        oversize_policy="crop_chunks",
+    )
+    if forcing_mode == "single_chunk_tf":
+        # Force deterministic draw of chunk 2 so 3-chunk sample is oversized and crops to 2 chunks.
+        tight._next_sampled_chunk = lambda _n: 2  # type: ignore[method-assign]
+    pack_tight = tight.next()
+    sample_tight = pack_tight.samples[0]
+    true_tokens = compute_sample_causal_tokens(
+        sample_tight,
+        latent_height=4,
+        latent_width=4,
+        forcing_mode=forcing_mode,
+        sampled_chunk=pack_tight.sampled_chunks[0],
+    )
+    assert sample_tight.target_latents is not None
+    assert sample_tight.target_latents.shape[1] == 12
+    assert pack_tight.sample_tokens == (expected_2chunk,)
+    assert pack_tight.active_tokens == true_tokens == expected_2chunk
+
+    # Verify Stage1Core packed layout active tokens match PackedSampleBatch.active_tokens exactly:
+    model, _ = _make_fp32_stage0p5_model()
+    core = Stage1Core(
+        model,
+        torch.zeros((2, 32, 263), dtype=torch.float32),
+        torch.device("cpu"),
+        {"stage": "stage1", "forcing_mode": forcing_mode},
+        latent_height=4,
+        latent_width=4,
+    )
+    loss = core.forward_loss(pack_tight, noise_seed=19)
+    assert loss.isfinite()
+    assert int(core.last_losses["packed_active_tokens"]) == pack_tight.active_tokens
+
+    # 2. Resume with buffered cropped T2VA sample must match unresumed sample_tokens/active_tokens:
+    def _make_stream() -> PackedPreencodedStream:
+        s = PackedPreencodedStream(
+            _ReplayStream(t2va_3chunks),
+            token_budget=expected_2chunk + 10,
+            latent_height=4,
+            latent_width=4,
+            stage="stage1",
+            forcing_mode=forcing_mode,
+            packing_buffer_size=3,
+            max_samples_per_pack=1,
+            oversize_policy="crop_chunks",
+        )
+        if forcing_mode == "single_chunk_tf":
+            s._next_sampled_chunk = lambda _n: 2  # type: ignore[method-assign]
+        return s
+
+    live = _make_stream()
+    _ = live.next()
+    saved = json.loads(json.dumps(live.state_dict()))
+    resumed = _make_stream()
+    resumed.load_state_dict(saved)
+    for _ in range(3):
+        a = live.next()
+        b = resumed.next()
+        assert a.sample_tokens == b.sample_tokens == (expected_2chunk,)
+        assert a.active_tokens == b.active_tokens == expected_2chunk
+        assert a.sampled_chunks == b.sampled_chunks
