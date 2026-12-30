@@ -27,7 +27,8 @@ from solar.backends.solar_video.data.archive import (
 )
 from solar.backends.solar_video.modeling.geometry import latent_frames_to_pixel_frames
 from solar.cli import main
-from tests.solar_video.recipes import H3_RECIPES
+from solar.config import load_config
+from tests.solar_video.recipes import H3_RECIPES, H3_WHOLE_GROUP, SIGMA_OVERRIDES
 from tests.solar_video.test_cfg_adapter_and_lora import _make_fused_qkv_mlp_synthetic_state
 from tests.solar_video.test_stage0p5_variable_length_packing import _create_varlen_dataset
 
@@ -281,7 +282,7 @@ def test_full_h3_trajectory_and_strict_resume(tmp_path, monkeypatch):
 
     # Only bypass the production GPU requirement. Exercise both native decoders.
     monkeypatch.setattr(optional, "require_h3_runtime", lambda: (torch, diffusers, transformers))
-    base, cfg = _full_config(tmp_path)
+    base, cfg = _full_config(tmp_path, SIGMA_OVERRIDES)
     if sys.platform == "darwin":
         # Some arm64 oneDNN builds cannot compile the grouped low-pass filter.
         monkeypatch.setattr(torch.backends.mkldnn, "enabled", False)
@@ -388,10 +389,10 @@ def test_full_h3_trajectory_and_strict_resume(tmp_path, monkeypatch):
             )
 
 
-def _full_config(tmp_path):
+def _full_config(tmp_path, overrides=()):
     data = _create_online_dataset(tmp_path)
     base = _backbone(tmp_path)
-    cfg = yaml.safe_load(next(H3_RECIPES.glob("*whole-group-sigma*")).read_text())
+    cfg = load_config(H3_WHOLE_GROUP, overrides).values
     cfg["model"].update(
         checkpoint_path=str(tmp_path / "backbone"),
         latent_width=4,

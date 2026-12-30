@@ -3,7 +3,7 @@
 Install the `solar_video` extra and supply the local H3 model package, the training
 and test indexes, the encoder contract and the matching silence latents. The
 [recipes](../../configs/solar_video_audio/minimax_h3/) use relative paths. The
-long-history recipes need full-length audio and video latents, a global caption
+long-history recipe needs full-length audio and video latents, a global caption
 and timestamped shot captions. A short preencoded clip can only supply the
 history it contains.
 
@@ -12,18 +12,28 @@ history it contains.
 | Stage 1 recipe | Conditioning | Training objective |
 | --- | --- | --- |
 | [Full DF](../../configs/solar_video_audio/minimax_h3/stage1-varlen-df-inversecfg-audio-full-sp2.yaml) | Mixed text and image inputs | Diffusion forcing with the existing rotating windows |
-| [Whole-group control](../../configs/solar_video_audio/minimax_h3/stage1-varlen-sctf-whole-group-constant-audio-full-sp8.yaml) | Text | Single-chunk teacher forcing with fixed scale 3.5 above the 0.15 threshold, no text dropout |
-| [Whole-group sigma](../../configs/solar_video_audio/minimax_h3/stage1-varlen-sctf-whole-group-sigma-audio-full-sp8.yaml) | Text | Same data and objective, scale 4.0 and 10% text dropout |
+| [Whole-group SCTF](../../configs/solar_video_audio/minimax_h3/stage1-varlen-sctf-whole-group-audio-full-sp8.yaml) | Text | Single-chunk teacher forcing over the full prefix |
 
-The two whole-group runs compare guidance settings jointly. Their learning rate,
-data, seed, attention and training mode match. For the sigma run, each modality
-uses its own shifted noise level and effective scale `1 + 3 * sigma`. The empty
-prompt prediction is detached. A dropped example uses empty prompts for all
-segments and bypasses the inverse guidance correction. Track the observed
-fraction in `text_dropout_ratio`.
+The whole-group recipe defaults to constant guidance at scale 3.5 for both
+modalities above the 0.15 threshold, with no text dropout. To enable sigma
+guidance at scale 4.0 and 10% text dropout, append these options to the same
+training command. Choose a separate output directory when comparing runs.
+
+```bash
+--set train.inverse_cfg.schedule=sigma \
+  --set train.inverse_cfg.scale=4.0 \
+  --set train.inverse_cfg.drop_text_prob=0.1
+```
+
+In this recipe, `audio_scale: null` inherits `scale`. Set
+`train.inverse_cfg.audio_scale` to override it independently. Under the
+sigma settings above, each modality uses its own shifted noise level and
+effective scale `1 + 3 * sigma`. The empty prompt prediction is detached.
+A dropped example uses empty prompts for all segments and bypasses the
+inverse guidance correction. Track the fraction in `text_dropout_ratio`.
 
 `model.training_mode=full` trains all H3 transformer parameters, starting from
-the backbone in these three recipes. The text encoder and VAEs remain frozen.
+the backbone in both recipes. The text encoder and VAEs remain frozen.
 Distributed full runs use FSDP FULL_SHARD, original parameter views, FP32
 reduction and local FP32 AdamW and EMA state. Choose a LoRA recipe for adapter
 training. The default mode is `lora`. Changing modes requires matching
@@ -31,7 +41,14 @@ initialization weights or a fresh start from the backbone.
 
 ### Temporal visibility
 
-Segment boundaries prefer shot cuts that yield 15–20 seconds. A segment can
+SCTF samples a zero-based target and retains the real history in the input
+window. The LoRA SCTF recipe uses fixed five-second groups and can rotate
+the window when the clip exceeds the token budget. Its windowed attention
+can read up to eight preceding media groups directly. The whole-group recipe
+selects `window_sampling: prefix`, `causal_training_history: full` and
+`oversize_policy: error` so the history always starts at the beginning of the clip.
+
+Its variable segment boundaries prefer shot cuts that yield 15–20 seconds. A segment can
 contain any positive number of shots. Short clips and long indivisible shots
 can fall outside that duration range. For each draw with N segments, the target
 k is uniform over 0 through N−1. The input contains true audio and video for
@@ -54,7 +71,7 @@ example uses eight local processes per node. Each H3 SP group has eight ranks.
 The global process count must match the recipe or its override.
 
 ```bash
-cfg=configs/solar_video_audio/minimax_h3/stage1-varlen-sctf-whole-group-sigma-audio-full-sp8.yaml
+cfg=configs/solar_video_audio/minimax_h3/stage1-varlen-sctf-whole-group-audio-full-sp8.yaml
 python -m solar config resolve --config "$cfg" --set train.smoke_largest_window=true
 ```
 

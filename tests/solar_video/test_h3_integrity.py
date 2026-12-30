@@ -9,8 +9,8 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-import yaml
 
+from solar.backends.solar_video.config import validate_config
 from solar.backends.solar_video.data.segments import plan_segments
 from solar.backends.solar_video.distributed.sp import (
     init_sequence_parallel,
@@ -29,9 +29,10 @@ from solar.backends.solar_video.training import (
     save_checkpoint,
 )
 from solar.backends.solar_video.training.trainer import checked_backward, update_factors
+from solar.config import load_config
 from solar.errors import CheckpointError
 from tests.solar_video import test_stage1_forcing_modes_and_packing as fixtures
-from tests.solar_video.recipes import H3_RECIPES
+from tests.solar_video.recipes import H3_WHOLE_GROUP, SIGMA_OVERRIDES
 
 
 def _gradients(rank, world, sp, token_mean=False):
@@ -194,26 +195,33 @@ def test_full_group_plan_and_ptf_guard():
         )
 
 
-def test_no_shot_count_limit_and_no_guidance_confounders():
-    sigma, control = [
-        yaml.safe_load(next(H3_RECIPES.glob(f"*whole-group-{x}*")).read_text())
-        for x in ("sigma", "constant")
-    ]
-    for recipe in (sigma, control):
-        del recipe["name"], recipe["runtime"]
-    guided = sigma["train"].pop("inverse_cfg")
+def test_guidance_overrides_only_change_inverse_cfg():
+    control = load_config(H3_WHOLE_GROUP).values
+    sigma = load_config(H3_WHOLE_GROUP, SIGMA_OVERRIDES).values
+    validate_config(control)
+    validate_config(sigma)
     original = control["train"].pop("inverse_cfg")
-    assert sigma == control
-    assert guided == dict(
-        original, schedule="sigma", scale=4.0, audio_scale=4.0, drop_text_prob=0.1
-    )
+    guided = sigma["train"].pop("inverse_cfg")
+    assert control == sigma
+    assert original["schedule"] == "constant"
+    assert original["scale"] == 3.5 and original["audio_scale"] is None
+    assert original["drop_text_prob"] == 0.0
+    assert guided == dict(original, schedule="sigma", scale=4.0, drop_text_prob=0.1)
+
+
+def test_no_shot_count_limit():
+    data = load_config(H3_WHOLE_GROUP).values["data"]
+    assert data["window_sampling"] == "prefix"
+    assert data["chunking"]["mode"] == "variable"
+    assert data["chunking"]["min_duration_sec"] == 15.0
+    assert data["chunking"]["max_duration_sec"] == 20.0
     # 242 latents = 821 frames. The first group contains nine shots, the second one.
     times = [*range(0, 18, 2), 18, 821 / 24]
     meta = dict(
         global_caption="A street",
         shots=[dict(start_sec=a, end_sec=b, caption=str(a)) for a, b in pairwise(times)],
     )
-    spec = plan_segments(meta, data_cfg=sigma["data"], num_latents=242, has_anchor=False)
+    spec = plan_segments(meta, data_cfg=data, num_latents=242, has_anchor=False)
     assert spec.audio_ends == (720, round(821 / 24 * 40))
 
 
@@ -225,7 +233,7 @@ def test_zero_based_supervision_keeps_full_history_and_isolates_documents():
     from solar.backends.solar_video.training.trainer import plan_supervision
 
     model, lora = fixtures._make_fp32_stage1_model()
-    train = yaml.safe_load(next(H3_RECIPES.glob("*whole-group-sigma*")).read_text())["train"]
+    train = load_config(H3_WHOLE_GROUP, SIGMA_OVERRIDES).values["train"]
     core = Stage1Core(
         model,
         torch.zeros(2, 32, 263),
@@ -237,6 +245,8 @@ def test_zero_based_supervision_keeps_full_history_and_isolates_documents():
         uncond_prompt_embeds=torch.zeros(1, 32),
         uncond_text_token_tags=torch.ones(1, dtype=torch.long),
     )
+    assert core.inverse_cfg_scale == core.inverse_cfg_audio_scale == 4.0
+    assert core.inverse_cfg_schedule == "sigma" and core.inverse_cfg_drop_text_prob == 0.1
     spec = SegmentSpec((*range(5, 60, 5), 62), tuple(range(28, 337, 28)), (2,) * 12, False)
     sample = PreencodedSample(
         "test",

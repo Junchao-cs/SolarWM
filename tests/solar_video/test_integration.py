@@ -27,7 +27,7 @@ def test_minimax_h3_training_recipes() -> None:
     backend = load_backend("solar_video")
     actual = set()
     paths = sorted(H3_RECIPES.glob("*.yaml"))
-    assert len(paths) == 10
+    assert len(paths) == 9
     assert len([p for p in paths if "lora384" in p.name]) == 7
     for path in paths:
         config = load_config(path).values

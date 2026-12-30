@@ -1,6 +1,6 @@
 schema: solarwm.run.v1
 action: train
-name: solar_video-stage1-varlen-sctf-whole-group-constant-audio-full-sp8
+name: solar_video-stage1-varlen-sctf-whole-group-audio-full-sp8
 model:
   family: solar_video
   architecture: minimax-h3-33b
@@ -101,7 +101,7 @@ train:
     enabled: true
     uncond_mode: image_only
     scale: 3.5
-    audio_scale: 3.5
+    audio_scale: null  # Inherit scale unless an independent audio scale is set.
     sigma_min: 0.15
     drop_text_prob: 0.0
   optimizer:
@@ -157,4 +157,4 @@ checkpoint:
   initialization: null
   stop_after_step: null
 runtime:
-  output_dir: outputs/solar_video-stage1-varlen-sctf-whole-group-constant-audio-full-sp8
+  output_dir: outputs/solar_video-stage1-varlen-sctf-whole-group-audio-full-sp8
