@@ -66,6 +66,7 @@ class PreencodedStream:
         # One sampler and one cache keep source choice global across all resolutions.
         # Validation uses the original test index and reference canvas.
         self._resolutions = tuple(data_cfg.get("resolutions", ())) if split == "train" else ()
+        self._source_digests = []
         self.rows: list[IndexRow] = []
         self._grids: list[tuple[int, int]] = []
         for resolution, entry in enumerate(self._resolutions or (data_cfg,)):
@@ -99,6 +100,13 @@ class PreencodedStream:
                 if self.prefetcher is None:
                     raise
                 index_path = self.prefetcher.ensure_metadata_file(str(index_name))
+            for source in (index_path, contract_raw):
+                if source is not None:
+                    digest = hashlib.sha256()
+                    with Path(source).open("rb") as handle:
+                        for block in iter(lambda: handle.read(1024 * 1024), b""):
+                            digest.update(block)
+                    self._source_digests.append(digest.hexdigest())
             rows = read_index(index_path)
             if self._resolutions:
                 self.rows.extend(
@@ -344,6 +352,7 @@ class PreencodedStream:
 
     def state_dict(self) -> dict[str, Any]:
         state = self.sampler.state_dict()
+        state["source_digests"] = self._source_digests
         if self.online:
             state["online"] = {
                 "shot_mode": self.data_cfg.get("shot_mode", "single"),
@@ -364,6 +373,8 @@ class PreencodedStream:
         return state
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if state.get("source_digests") != self._source_digests:
+            raise DataContractError("Training index or encoder contract changed on resume")
         if state.get("online") != self.state_dict().get("online"):
             raise DataContractError(
                 "Encoding, segmentation, resolution or window settings changed on resume"

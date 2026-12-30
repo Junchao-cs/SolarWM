@@ -1,10 +1,10 @@
-"""Atomic transactional checkpoints, stage-to-stage LoRA initialization, and exact resume."""
+"""Transactional H3 training checkpoints and explicit weight-only initialization."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -14,17 +14,28 @@ import torch
 from solar.backends.solar_video.modeling.lora import LoRARuntime, canonical_lora_key
 from solar.errors import CheckpointError
 
+from .full import FullWeights
+from .integrity import (
+    atomic_bytes,
+    capture_rng,
+    coordinated,
+    digest,
+    rank_world,
+    restore_rng,
+    verify_optimizer,
+)
+
 MANIFEST_FILE = "checkpoint-manifest.json"
 COMPLETE_FILE = "COMPLETE.json"
+Weights = LoRARuntime | FullWeights
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with tmp.open("wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+def _json(value: Any) -> bytes:
+    return (json.dumps(value, sort_keys=True, allow_nan=False, indent=2) + "\n").encode()
+
+
+def _name(component: str, full: bool, rank: int) -> str:
+    return f"{component}-rank{rank:05d}.pt" if full else f"{component}.pt"
 
 
 def save_checkpoint(
@@ -34,79 +45,203 @@ def save_checkpoint(
     stage: str,
     causal_mode: str,
     objective: str,
-    lora: LoRARuntime,
+    lora: Weights,
     ema: Any | None = None,
     optimizer: Any | None = None,
     scheduler: Any | None = None,
     stream_state: Mapping[str, Any] | None = None,
     extra_state: Mapping[str, Any] | None = None,
     save_optimizer: bool = True,
+    contract: Mapping[str, Any] | None = None,
+    sp_size: int = 1,
 ) -> Path:
-    """Atomically commit a step checkpoint with manifest and `.safetensors` LoRA export."""
-
+    """All ranks participate. Publish one immutable directory after all writers finish."""
     from safetensors.torch import save_file
 
-    ckpt_dir = Path(output_dir) / "checkpoints" / f"step-{step:07d}"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    rank, world = rank_world()
+    full = isinstance(lora, FullWeights)
+    if step <= 0 or sp_size < 1 or world % sp_size:
+        raise CheckpointError("Invalid checkpoint step or parallel topology")
+    final = Path(output_dir) / "checkpoints" / f"step-{step:07d}"
 
-    components: list[str] = []
-    live_state = lora.state_dict()
-    torch.save(
-        {"schema": "solar_video.adapter.v1", "student_lora": live_state}, ckpt_dir / "adapter.pt"
-    )
-    components.append("adapter.pt")
+    def prepare():
+        if rank:
+            return None
+        final.parent.mkdir(parents=True, exist_ok=True)
+        if final.exists():
+            # The low-level stream API permits callers to pre-stage DP cursors.
+            if contract is not None or any(
+                not f.match("stream_state_dp*.json") for f in final.iterdir()
+            ):
+                raise CheckpointError(f"Refusing to replace checkpoint {final}")
+            return str(final)
+        return tempfile.mkdtemp(dir=final.parent, prefix=f".{final.name}.")
 
-    # Also export portable safetensors adapter weights for direct diffusers/PEFT loading:
-    save_file(dict(live_state), str(ckpt_dir / "adapter_model.safetensors"))
-    components.append("adapter_model.safetensors")
+    folder = Path(coordinated(prepare, "checkpoint prepare")[0])
 
-    if ema is not None:
-        ema_payload = ema.state_dict()
-        torch.save(ema_payload, ckpt_dir / "ema.pt")
-        components.append("ema.pt")
-        ema_bf16 = {k: v.to(torch.bfloat16) for k, v in ema_payload["shadow"].items()}
-        save_file(ema_bf16, str(ckpt_dir / "ema_adapter_model.safetensors"))
-        components.append("ema_adapter_model.safetensors")
+    def write():
+        names = []
 
-    if save_optimizer and optimizer is not None:
-        opt_payload: dict[str, Any] = {"optimizer": optimizer.state_dict()}
-        if scheduler is not None:
-            opt_payload["scheduler"] = scheduler.state_dict()
-        torch.save(opt_payload, ckpt_dir / "optimizer.pt")
-        components.append("optimizer.pt")
+        def save(name, obj):
+            torch.save(obj, folder / name)
+            names.append(name)
 
-    if stream_state is not None:
-        _atomic_write_bytes(
-            ckpt_dir / "stream_state.json",
-            (json.dumps(dict(stream_state), indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        save(f"rng-rank{rank:05d}.pt", capture_rng())
+        if stream_state is not None and rank % sp_size == 0:
+            data = _json(dict(stream_state))
+            if contract is not None:
+                name = f"stream_state_dp{rank // sp_size:02d}.json"
+                atomic_bytes(folder / name, data)
+                names.append(name)
+            if not rank:
+                atomic_bytes(folder / "stream_state.json", data)
+                names.append("stream_state.json")
+                if contract is None:
+                    names.extend(p.name for p in folder.glob("stream_state_dp*.json"))
+        if full:
+            save(_name("model", True, rank), lora.state_dict())
+        elif rank == 0:
+            state = lora.state_dict()
+            save("adapter.pt", {"schema": "solar_video.adapter.v1", "student_lora": state})
+            save_file(dict(state), str(folder / "adapter_model.safetensors"))
+            names.append("adapter_model.safetensors")
+        if full or rank == 0:
+            if ema is not None:
+                payload = ema.state_dict()
+                save(_name("ema", full, rank), payload)
+                if not full:
+                    weights = {k: v.to(torch.bfloat16) for k, v in payload["shadow"].items()}
+                    save_file(weights, str(folder / "ema_adapter_model.safetensors"))
+                    names.append("ema_adapter_model.safetensors")
+            if save_optimizer and optimizer is not None:
+                state = {
+                    "step": step,
+                    "optimizer": optimizer.state_dict(),
+                    "local_numel": sum(p.numel() for p in lora.parameters),
+                }
+                if scheduler is not None:
+                    state["scheduler"] = scheduler.state_dict()
+                verify_optimizer(state, step, require_scheduler=scheduler is not None)
+                save(_name("optimizer", full, rank), state)
+        return {
+            n: {"bytes": (folder / n).stat().st_size, "sha256": digest(folder / n)} for n in names
+        }
+
+    files = {k: v for receipt in coordinated(write, "checkpoint write") for k, v in receipt.items()}
+
+    def publish():
+        if rank:
+            return
+        manifest = dict(
+            schema="solar_video.checkpoint.v2",
+            step=step,
+            contract=dict(
+                family="solar_video",
+                stage=stage,
+                causal_mode=causal_mode,
+                objective=objective,
+                weights=lora.metadata(),
+                world_size=world,
+                sp_size=sp_size,
+                training=contract,
+            ),
+            components=sorted(files),
+            files=files,
+            extra_state=dict(extra_state or {}),
         )
-        components.append("stream_state.json")
-    for dp_sf in sorted(ckpt_dir.glob("stream_state_dp*.json")):
-        if dp_sf.name not in components:
-            components.append(dp_sf.name)
+        for name, entry in files.items():
+            if (folder / name).stat().st_size != entry["bytes"]:
+                raise CheckpointError(f"Incomplete checkpoint component {name}")
+        data = _json(manifest)
+        atomic_bytes(folder / MANIFEST_FILE, data)
+        atomic_bytes(
+            folder / COMPLETE_FILE,
+            _json(dict(step=step, manifest_sha256=hashlib.sha256(data).hexdigest())),
+        )
+        if folder != final:
+            folder.rename(final)
 
-    manifest = {
-        "schema": "solar_video.checkpoint.v1",
-        "step": int(step),
-        "contract": {
-            "family": "solar_video",
-            "stage": stage,
-            "causal_mode": causal_mode,
-            "objective": objective,
-            "lora": lora.metadata(),
-        },
-        "components": sorted(components),
-        "extra_state": dict(extra_state or {}),
-    }
-    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    _atomic_write_bytes(ckpt_dir / MANIFEST_FILE, manifest_bytes)
-    digest = hashlib.sha256(manifest_bytes).hexdigest()
-    complete = {"step": int(step), "manifest_sha256": digest}
-    _atomic_write_bytes(
-        ckpt_dir / COMPLETE_FILE,
-        (json.dumps(complete, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-    )
-    return ckpt_dir
+    coordinated(publish, "checkpoint publish")
+    return final
+
+
+def _verify(
+    folder: Path,
+    *,
+    weights: Weights,
+    contract: Mapping[str, Any] | None = None,
+    init_stage: str | None = None,
+) -> dict[str, Any]:
+    rank, world = rank_world()
+    try:
+        data = (folder / MANIFEST_FILE).read_bytes()
+        marker = json.loads((folder / COMPLETE_FILE).read_bytes())
+        meta = json.loads(data)
+        if meta["schema"] != "solar_video.checkpoint.v2":
+            raise CheckpointError(
+                "Strict resume requires v2. Use initialization for legacy weights"
+            )
+        if marker["manifest_sha256"] != hashlib.sha256(data).hexdigest():
+            raise CheckpointError("Checkpoint manifest digest mismatch")
+        step = meta["step"]
+        if (
+            type(step) is not int
+            or step < 1
+            or marker["step"] != step
+            or folder.name != f"step-{step:07d}"
+        ):
+            raise CheckpointError("Checkpoint step disagrees with marker or directory")
+        saved = meta["contract"]
+        if saved["world_size"] != world or saved["weights"] != weights.metadata():
+            raise CheckpointError("Checkpoint topology or model layout mismatch")
+        if init_stage is not None and init_stage != saved["stage"]:
+            raise CheckpointError("Full weight initialization stage mismatch")
+        if contract is not None:
+            old = saved["training"]
+            if not old or old["sha256"] != contract["sha256"]:
+                raise CheckpointError("Training contract changed on resume")
+            if old["max_steps"] != contract["max_steps"] and not (
+                step == old["max_steps"] and step < contract["max_steps"]
+            ):
+                raise CheckpointError("Cannot change an unfinished learning-rate schedule")
+        if sorted(meta["files"]) != meta["components"]:
+            raise CheckpointError("Checkpoint inventory mismatch")
+        for i, name in enumerate(meta["components"]):
+            if Path(name).name != name:
+                raise CheckpointError("Invalid checkpoint component name")
+            f = folder / name
+            entry = meta["files"][name]
+            if not f.is_file() or f.stat().st_size != entry["bytes"]:
+                raise CheckpointError(f"Missing or truncated checkpoint component {name}")
+            if i % world == rank and digest(f) != entry["sha256"]:
+                raise CheckpointError(f"Digest mismatch for checkpoint component {name}")
+        return meta
+    except (OSError, TypeError, ValueError, KeyError) as error:
+        raise CheckpointError(f"Invalid checkpoint in {folder}: {error}") from error
+
+
+def _load(folder: Path, meta: Mapping[str, Any], name: str) -> Any:
+    if name not in meta["files"]:
+        raise CheckpointError(f"Checkpoint does not contain required {name}")
+    return torch.load(folder / name, map_location="cpu", weights_only=True)
+
+
+def initialize_full(spec: Mapping[str, Any], weights: FullWeights, ema: Any = None) -> None:
+    """Import a local full-model shard, leaving optimizer, cursor and RNG fresh."""
+    rank, _ = rank_world()
+
+    def read():
+        folder = resolve_checkpoint_dir(spec["path"])
+        meta = _verify(folder, weights=weights, init_stage=spec["stage"])
+        shadow = spec["weight_source"] == "ema"
+        state = _load(folder, meta, _name("ema" if shadow else "model", True, rank))
+        tensors = state["shadow"] if shadow else state
+        if ema is None:
+            weights.load_state_dict(tensors)
+        else:
+            ema.load_state_dict(dict(schema="solar_video.ema.v1", shadow=tensors, num_updates=1))
+
+    coordinated(read, "initialize full weights")
 
 
 def resolve_checkpoint_dir(path: str | Path) -> Path:
@@ -120,7 +255,7 @@ def resolve_checkpoint_dir(path: str | Path) -> Path:
     ckpt_parent = root / "checkpoints" if (root / "checkpoints").is_dir() else root
     if ckpt_parent.is_dir():
         candidates = sorted(
-            (p for p in ckpt_parent.iterdir() if p.is_dir() and (p / COMPLETE_FILE).is_file()),
+            (p for p in ckpt_parent.glob("step-*") if p.is_dir() and (p / COMPLETE_FILE).is_file()),
             key=lambda p: p.name,
         )
         if candidates:
@@ -207,38 +342,72 @@ def initialize_role_from_spec(
 def resume_full_checkpoint(
     path: str | Path,
     *,
-    lora: LoRARuntime,
-    ema: Any | None = None,
-    optimizer: Any | None = None,
-    scheduler: Any | None = None,
-    stream: Any | None = None,
+    lora: Weights,
+    ema: Any = None,
+    optimizer: Any = None,
+    scheduler: Any = None,
+    stream: Any = None,
     dp_rank: int | None = None,
+    contract: Mapping[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Restore full training state (step, live/EMA LoRA, optimizer, scheduler, stream)."""
+    """Restore only a verified same-layout checkpoint. Never fall back to another DP cursor."""
+    rank, _ = rank_world()
+    full = isinstance(lora, FullWeights)
+    folder = Path(
+        coordinated(
+            lambda: str(resolve_checkpoint_dir(path)) if not rank else None, "resolve checkpoint"
+        )[0]
+    )
+    # Do not broadcast the potentially large inventory or optimizer payloads.
+    meta: dict[str, Any] = {}
 
-    ckpt_dir = resolve_checkpoint_dir(path)
-    manifest = json.loads((ckpt_dir / MANIFEST_FILE).read_text(encoding="utf-8"))
-    step = int(manifest["step"])
-
-    lora.load_state_dict(load_lora_weights_from_path(ckpt_dir, weight_source="live"))
-    if ema is not None and (ckpt_dir / "ema.pt").is_file():
-        ema.load_state_dict(torch.load(ckpt_dir / "ema.pt", map_location="cpu", weights_only=True))
-    if optimizer is not None and (ckpt_dir / "optimizer.pt").is_file():
-        opt_state = torch.load(ckpt_dir / "optimizer.pt", map_location="cpu", weights_only=True)
-        optimizer.load_state_dict(opt_state["optimizer"])
-        if scheduler is not None and "scheduler" in opt_state:
-            scheduler.load_state_dict(opt_state["scheduler"])
-    if stream is not None:
-        dp_sf = (
-            ckpt_dir / f"stream_state_dp{int(dp_rank):02d}.json" if dp_rank is not None else None
-        )
-        if dp_sf is not None and dp_sf.is_file():
-            stream.load_state_dict(json.loads(dp_sf.read_text(encoding="utf-8")))
-        elif (ckpt_dir / "stream_state.json").is_file():
-            stream.load_state_dict(
-                json.loads((ckpt_dir / "stream_state.json").read_text(encoding="utf-8"))
+    def verify():
+        meta.update(_verify(folder, weights=lora, contract=contract))
+        required = [f"rng-rank{rank:05d}.pt", _name("model", True, rank) if full else "adapter.pt"]
+        if optimizer is not None:
+            required.append(_name("optimizer", full, rank))
+        if ema is not None:
+            required.append(_name("ema", full, rank))
+        if stream is not None:
+            required.append(
+                f"stream_state_dp{dp_rank:02d}.json" if dp_rank is not None else "stream_state.json"
             )
-    return step, dict(manifest.get("extra_state") or {})
+        missing = set(required) - meta["files"].keys()
+        if missing:
+            raise CheckpointError(f"Missing required components {sorted(missing)}")
+
+    coordinated(verify, "checkpoint preflight")
+    step = meta["step"]
+
+    def restore():
+        if full:
+            lora.load_state_dict(_load(folder, meta, _name("model", True, rank)))
+        else:
+            lora.load_state_dict(_load(folder, meta, "adapter.pt")["student_lora"], broadcast=False)
+        if ema is not None:
+            ema.load_state_dict(_load(folder, meta, _name("ema", full, rank)))
+        if optimizer is not None:
+            payload = _load(folder, meta, _name("optimizer", full, rank))
+            verify_optimizer(payload, step, require_scheduler=scheduler is not None)
+            if payload["local_numel"] != sum(p.numel() for p in lora.parameters):
+                raise CheckpointError("Optimizer shard layout changed")
+            optimizer.load_state_dict(payload["optimizer"])
+            if scheduler is not None:
+                scheduler.load_state_dict(payload["scheduler"])
+        if stream is not None:
+            name = (
+                f"stream_state_dp{dp_rank:02d}.json" if dp_rank is not None else "stream_state.json"
+            )
+            if name not in meta["files"]:
+                raise CheckpointError(f"Missing required data cursor {name}")
+            state = json.loads((folder / name).read_bytes())
+            if dp_rank is not None and state.get("dp_rank", dp_rank) != dp_rank:
+                raise CheckpointError("Data cursor belongs to another DP replica")
+            stream.load_state_dict(state)
+        restore_rng(_load(folder, meta, f"rng-rank{rank:05d}.pt"))
+
+    coordinated(restore, "checkpoint restore")
+    return step, dict(meta.get("extra_state") or {})
 
 
 __all__ = [

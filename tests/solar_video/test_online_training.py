@@ -205,6 +205,11 @@ def test_one_source_visit_per_epoch_across_data_replicas(shuffle, shards):
 def test_online_config_bounds():
     for path in H3_RECIPES.glob("*.yaml"):
         cfg = yaml.safe_load(path.read_text())
+        if cfg["train"].get("whole_group_causal"):
+            assert cfg["data"]["shot_mode"] == "multi"
+            assert cfg["data"]["window_sampling"] == "prefix"
+            validate_config(cfg)
+            continue
         assert cfg["data"]["t2va_prob"] == 0.7
         assert cfg["data"]["text_encoding"] == "online"
         assert cfg["data"]["shot_mode"] == "single"

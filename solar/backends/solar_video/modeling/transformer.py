@@ -415,6 +415,10 @@ def wrap_diffusers_minimax_h3_class() -> type[Any]:
                 a_out = sequence_all_gather(a_out, dim=1)
             video_output = v_out.index_select(1, video_indices)
             audio_output = a_out.index_select(1, audio_indices)
+            # Even a silent DP replica must visit the sharded audio head in backward.
+            # An empty sum connects the graph without reading any audio values.
+            if self.training and a_out.requires_grad and self.audio_proj_out.weight.requires_grad:
+                video_output = video_output + a_out[:, :0].sum()
             if not return_dict:
                 return video_output, audio_output
             return MiniMaxH3TransformerOutput(sample=video_output, audio_sample=audio_output)
@@ -758,6 +762,10 @@ def build_synthetic_minimax_h3_model(
                 a_out = sequence_all_gather(a_out, dim=1)
             video_output = v_out.index_select(1, video_indices)
             audio_output = a_out.index_select(1, audio_indices)
+            # Even a silent DP replica must visit the sharded audio head in backward.
+            # An empty sum connects the graph without reading any audio values.
+            if self.training and a_out.requires_grad and self.audio_proj_out.weight.requires_grad:
+                video_output = video_output + a_out[:, :0].sum()
             if not return_dict:
                 return video_output, audio_output
             return TransformerOutput(sample=video_output, audio_sample=audio_output)

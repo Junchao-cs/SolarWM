@@ -308,7 +308,10 @@ def _sp2_mixed_stage0p5_worker(rank: int, port: int, out_file: str) -> None:
         loss = core.forward_packed_loss(
             samples, sample_noise_seeds=[11, 22, 33], pad_to_tokens=active + 39
         )
-        (loss * 0.5).backward()
+        from solar.backends.solar_video.training.trainer import checked_backward, update_factors
+
+        factors, _ = update_factors([len(samples)], len(samples), 0, loss.device)
+        checked_backward(loss, factors[0], 1)
         sync_lora_gradients(lora.parameters)
         if rank == 0:
             torch.save(
@@ -400,7 +403,7 @@ def test_stage0p5_mixed_i2va_t2va_packed_vs_unpacked_and_sp2_parity(tmp_path: Pa
     sp2_payload = torch.load(out_pt, map_location="cpu", weights_only=True)
     assert pytest.approx(sp2_payload["loss"], rel=1e-5, abs=1e-5) == ref_loss
     for key, rg in ref_grads.items():
-        assert torch.allclose(sp2_payload["grads"][key] * 2.0, rg, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(sp2_payload["grads"][key], rg, atol=1e-4, rtol=1e-4)
 
 
 def test_per_dp_stream_checkpoint_and_cross_dp_resume(tmp_path: Path) -> None:

@@ -143,6 +143,7 @@ class Stage0p5Core:
 
         self.loss_reduction = str(loss_reduction)
         self.update_audio_scale: float = 1.0
+        self.pack_audio_factor = 1.0
         self.last_losses: dict[str, float] = {}
         self._layouts: OrderedDict[str, BidirectionalLayout] = OrderedDict()
         self._packed_layouts: OrderedDict[str, PackedBidirectionalLayout] = OrderedDict()
@@ -684,7 +685,10 @@ class Stage0p5Core:
         pack_audio_sample_mean = sum(supervised_a_losses) / float(num_samples)
         supervised_audio_mean = sum(supervised_a_losses) / float(len(supervised_a_losses))
         scale = 1.0 if self.audio_loss_normalization == "sample_mean" else self.update_audio_scale
-        total = video_loss + self.audio_loss_weight * scale * pack_audio_sample_mean
+        total = (
+            video_loss
+            + self.audio_loss_weight * scale * self.pack_audio_factor * pack_audio_sample_mean
+        )
         self.last_losses = {
             "video_loss": float(video_loss.detach().item()),
             "audio_loss": float(supervised_audio_mean.detach().item()),

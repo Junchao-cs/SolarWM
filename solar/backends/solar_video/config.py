@@ -599,13 +599,23 @@ def validate_config(config: Mapping[str, Any]) -> RunContract:
 
     runtime = _mapping(config, "runtime")
     _nonempty_str(runtime, "output_dir", "runtime")
-    adapter = _mapping(model, "adapter", "model")
-    if adapter.get("type") != "lora" or adapter.get("target") != "block_qkvo_ffn":
-        raise ConfigurationError("model.adapter requires type='lora' and target='block_qkvo_ffn'")
-    rank = _pos_int(adapter, "rank", "model.adapter")
-    alpha = _pos_int(adapter, "alpha", "model.adapter")
-    if alpha != rank:
-        raise ConfigurationError("model.adapter requires alpha == rank")
+    mode = model.get("training_mode", "lora")
+    if mode not in ("lora", "full"):
+        raise ConfigurationError("model.training_mode must be lora or full")
+    if mode == "full":
+        rank = 0
+        if model.get("transformer_device_map") is not None:
+            raise ConfigurationError("Full training requires transformer_device_map=null")
+    else:
+        adapter = _mapping(model, "adapter", "model")
+        if adapter.get("type") != "lora" or adapter.get("target") != "block_qkvo_ffn":
+            raise ConfigurationError(
+                "model.adapter requires type='lora' and target='block_qkvo_ffn'"
+            )
+        rank = _pos_int(adapter, "rank", "model.adapter")
+        alpha = _pos_int(adapter, "alpha", "model.adapter")
+        if alpha != rank:
+            raise ConfigurationError("model.adapter requires alpha == rank")
 
     num_frames_per_block = int(model.get("num_frames_per_block", 5))
     if num_frames_per_block != 5:
@@ -800,6 +810,48 @@ def validate_config(config: Mapping[str, Any]) -> RunContract:
         micro_batch_size=micro_bsz,
     )
     validate_window_sampling(data, packing=packing_contract is not None)
+    whole = train.get("whole_group_causal", False)
+    if not isinstance(whole, bool):
+        raise ConfigurationError("train.whole_group_causal must be a boolean")
+    if whole:
+        pack = train.get("sequence_packing") or {}
+        if not (
+            stage == "stage1"
+            and forcing_mode == "single_chunk_tf"
+            and objective == "flow_matching"
+            and shot_mode == "multi"
+            and encoding == "online"
+        ):
+            raise ConfigurationError(
+                "Whole-group attention requires online multi-shot Stage 1 single_chunk_tf"
+            )
+        if not (
+            causal_training_history == "full"
+            and data.get("window_sampling", "rotate" if "resolutions" in data else "prefix")
+            == "prefix"
+            and not video_sink_latents
+            and rollout_prior_raw is None
+            and pack.get("oversize_policy", "error") == "error"
+            and packing_contract is not None
+        ):
+            raise ConfigurationError(
+                "Whole-group attention requires full prefix history and oversize_policy=error"
+            )
+        if (train.get("resampling_forcing") or {}).get("enabled"):
+            raise ConfigurationError("Whole-group attention cannot resample clean history")
+    smoke = train.get("smoke_largest_window", False)
+    if not isinstance(smoke, bool) or (
+        smoke
+        and (
+            not whole
+            or (data.get("long") or {}).get("enabled")
+            or micro_bsz != 1
+            or train.get("gradient_accumulation_steps") != 1
+        )
+    ):
+        raise ConfigurationError("train.smoke_largest_window requires one whole-group microbatch")
+    if smoke and (checkpoint.get("resume_from") or pack.get("max_samples_per_pack", 1) != 1):
+        raise ConfigurationError("Smoke requires one sample per pack and a fresh run")
     if _pos_int(train, "global_batch_size", "train") != expected_gbs:
         raise ConfigurationError(
             f"train.global_batch_size={train['global_batch_size']} != "
@@ -814,6 +866,8 @@ def validate_config(config: Mapping[str, Any]) -> RunContract:
     opt = _mapping(train, "optimizer", "train")
     if _finite_float(opt, "learning_rate", "train.optimizer") <= 0:
         raise ConfigurationError("train.optimizer.learning_rate must be > 0")
+    if "gradient_clip" in opt and _finite_float(opt, "gradient_clip", "train.optimizer") <= 0:
+        raise ConfigurationError("gradient_clip must be finite and positive")
     _nonneg_int(opt, "warmup_steps", "train.optimizer")
     _pos_int(checkpoint, "save_every_steps", "checkpoint")
     ema = _mapping(checkpoint, "ema", "checkpoint")
@@ -823,6 +877,16 @@ def validate_config(config: Mapping[str, Any]) -> RunContract:
         decay = _finite_float(ema, "decay", "checkpoint.ema")
         if not (0.0 < decay < 1.0):
             raise ConfigurationError("checkpoint.ema.decay must lie in (0, 1)")
+    if checkpoint.get("stop_after_step") is not None and (
+        _pos_int(checkpoint, "stop_after_step", "checkpoint") > train["max_steps"]
+    ):
+        raise ConfigurationError("checkpoint.stop_after_step exceeds train.max_steps")
+    if checkpoint.get("resume_from") is not None:
+        _nonempty_str(checkpoint, "resume_from", "checkpoint")
+    if type(checkpoint.get("save_optimizer", True)) is not bool:
+        raise ConfigurationError("checkpoint.save_optimizer must be a boolean")
+    if mode == "lora" and (fsdp_raw or {}).get("shard_trainable_params"):
+        raise ConfigurationError("LoRA training requires replicated adapter parameters")
     init_cfg = checkpoint.get("initialization")
     if init_cfg is not None:
         if not isinstance(init_cfg, Mapping):
@@ -850,12 +914,26 @@ def validate_config(config: Mapping[str, Any]) -> RunContract:
                 raise ConfigurationError(
                     f"checkpoint.initialization.{role}.stage must be in {sorted(SUPPORTED_STAGES)}"
                 )
-    elif stage in {"stage1", "stage1p5"} and not checkpoint.get("resume_from"):
+    elif (stage == "stage1p5" or (stage == "stage1" and mode == "lora")) and not checkpoint.get(
+        "resume_from"
+    ):
         raise ConfigurationError(
             f"{stage} requires checkpoint.initialization or checkpoint.resume_from"
         )
     validation = _mapping(config, "validation")
     _pos_int(validation, "sample_count", "validation")
+    if "media_samples_per_mode" in validation:
+        count = _nonneg_int(validation, "media_samples_per_mode", "validation")
+        if count and (not audio_enabled or validation.get("fps", 24) != 24):
+            raise ConfigurationError("H3 media validation requires stereo audio and 24 fps")
+    passes = validation.get("passes", ["live", "ema"])
+    if (
+        not isinstance(passes, list)
+        or not passes
+        or any(x not in ("live", "ema") for x in passes)
+        or len(set(passes)) != len(passes)
+    ):
+        raise ConfigurationError("validation.passes requires distinct live or ema entries")
     val_decode = int(
         validation.get("decode_latents", validation.get("latent_frames", encoded_latents))
     )

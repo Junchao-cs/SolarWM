@@ -39,6 +39,8 @@ h3 = [
   "imageio-ffmpeg==0.6.0",
 ]
 solar_video = [
+  "av>=13.1",
+  "accelerate>=1.0",
   "torch>=2.5",
   "torchvision>=0.20",
   "pillow>=11",
@@ -71,6 +73,7 @@ ltx = [
   "av",
 ]
 dev = [
+  "av>=13.1",
   "peft==0.20.0",
   "build>=1.2",
   "decord>=0.6",

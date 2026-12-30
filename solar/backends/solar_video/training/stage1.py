@@ -151,6 +151,7 @@ class Stage1Core:
         self.silence = silence_latents
         self.device = device
         self.train_cfg = dict(train_cfg)
+        self.whole_group_causal = bool(train_cfg.get("whole_group_causal", False))
         self.loss_reduction = str(loss_reduction)
 
         self.train_target_latents = int(train_target_latents)
@@ -186,6 +187,7 @@ class Stage1Core:
             train_cfg.get("audio_loss_normalization", "supervised_mean")
         )
         self.update_audio_scale: float = 1.0
+        self.pack_audio_factor = 1.0
 
         inv_raw = train_cfg.get("inverse_cfg") or {}
         self.inverse_cfg_enabled = bool(inv_raw.get("enabled", False))
@@ -359,6 +361,7 @@ class Stage1Core:
                 video_sink_latents=sink_latents,
                 compact_clean_history=compact_hist,
                 history_routing_top_k=self._routing_top_k,
+                whole_group_causal=self.whole_group_causal,
                 patch_size=self.patch_size,
             ).to(self.device)
             self._layouts[key] = built
@@ -405,6 +408,7 @@ class Stage1Core:
                 width=self.latent_width,
                 max_prior_clean_chunks=eff_prior,
                 history_routing_top_k=self._routing_top_k,
+                whole_group_causal=self.whole_group_causal,
                 patch_size=self.patch_size,
                 pad_to_length=pad_to_length,
             ).to(self.device)
@@ -906,6 +910,7 @@ class Stage1Core:
                 if self.inverse_cfg_enabled:
                     uc_inputs_list.append(self._uncond_inputs(prep.inputs))
 
+            packed_rf_stats["dropped_prompts"] = float(sum(drop_flags))
             packed_v_rows = torch.cat(video_row_parts, dim=1)
             packed_a_rows = torch.cat(audio_row_parts, dim=1)
 
@@ -1256,7 +1261,10 @@ class Stage1Core:
 
         pack_audio_sample_mean = sum(sup_a_losses) / float(num_samples)
         sup_audio_mean = sum(sup_a_losses) / float(len(sup_a_losses))
-        total = video_loss + eff_audio_weight * a_scale * pack_audio_sample_mean
+        total = (
+            video_loss
+            + eff_audio_weight * a_scale * self.pack_audio_factor * pack_audio_sample_mean
+        )
         self.last_losses = {
             "video_loss": float(video_loss.detach().item()),
             "audio_loss": float(sup_audio_mean.detach().item()),

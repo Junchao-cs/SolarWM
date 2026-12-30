@@ -34,6 +34,11 @@ def _worker(rank, rendezvous, config):
         "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=45)
     )
     try:
+        if config["model"]["training_mode"] == "full":
+            config["checkpoint"]["stop_after_step"] = 1
+            run_training(config, text_encoder=_Encoder(), model_builder=_tiny_builder)
+            config["checkpoint"]["stop_after_step"] = None
+            config["checkpoint"]["resume_from"] = config["runtime"]["output_dir"]
         result = run_training(config, text_encoder=_Encoder(), model_builder=_tiny_builder)
         assert result["step"] == 2
         assert math.isfinite(result["loss"]) and result["grad_norm"] > 0
@@ -43,10 +48,12 @@ def _worker(rank, rendezvous, config):
 
 
 @pytest.mark.parametrize("sp", [1, 2])
-def test_two_rank_training_metrics_and_validation(tmp_path, monkeypatch, sp):
+@pytest.mark.parametrize("mode", ["lora", "full"])
+def test_two_rank_training_metrics_and_validation(tmp_path, monkeypatch, sp, mode):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     recipe = H3_RECIPES / "stage0p5-varlen-inversecfg-audio-lora384-sp2.yaml"
     config = yaml.safe_load(recipe.read_text())
+    config["model"]["training_mode"] = mode
     resolutions = []
     for width, budget in [(64, 128), (96, 144)]:
         key = f"clip-{width}"
@@ -90,7 +97,9 @@ def test_two_rank_training_metrics_and_validation(tmp_path, monkeypatch, sp):
         packing_buffer_size=2, max_samples_per_pack=1, pad_to_max_tokens=True
     )
     config["train"]["fsdp"].update(frozen_base_shard_size=2, sharding_strategy="FULL_SHARD")
-    config["validation"].update(num_inference_steps=1, sample_count=1, smoke_step=2)
+    config["validation"].update(
+        media_samples_per_mode=0, num_inference_steps=1, sample_count=1, smoke_step=2
+    )
     out = tmp_path / "output"
     config["runtime"]["output_dir"] = str(out)
 

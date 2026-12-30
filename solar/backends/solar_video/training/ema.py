@@ -1,4 +1,4 @@
-"""FP32 exponential moving average (EMA) tracker over trainable LoRA parameters."""
+"""FP32 exponential moving average (EMA) tracker over trainable parameters."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import torch
 
 
 class ShardedEMA:
-    """FP32 EMA shadow weights for LoRA parameters with reversible shadow evaluation."""
+    """FP32 EMA shadow weights for trainable parameters with reversible shadow evaluation."""
 
     def __init__(
         self,
@@ -49,7 +49,7 @@ class ShardedEMA:
 
     @contextmanager
     def apply_shadow(self) -> Any:
-        """Temporarily swap EMA weights into the live LoRA parameters for validation/export."""
+        """Temporarily swap EMA weights into the live trainable parameters for validation/export."""
 
         backup = OrderedDict((key, param.detach().clone()) for key, param in self._params.items())
         try:
@@ -77,7 +77,7 @@ class ShardedEMA:
             raise ValueError(f"unsupported EMA checkpoint schema: {payload.get('schema')!r}")
         shadow_in = payload["shadow"]
         if set(shadow_in) != set(self.shadow):
-            raise ValueError("EMA shadow parameter keys differ from live LoRA")
+            raise ValueError("EMA shadow parameter keys differ from live parameters")
         with torch.no_grad():
             for key, target in self.shadow.items():
                 target.copy_(shadow_in[key].to(device=target.device, dtype=torch.float32))

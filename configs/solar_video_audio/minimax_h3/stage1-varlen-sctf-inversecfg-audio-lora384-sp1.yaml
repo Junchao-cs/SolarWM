@@ -153,6 +153,7 @@ train:
   timestep_min_sigma: 0.0
   video_timestep_shift: 12.0
 validation:
+  media_samples_per_mode: 2
   decode_latents: 47
   fps: 24
   latent_frames: 47

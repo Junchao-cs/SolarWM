@@ -27,7 +27,8 @@ def test_minimax_h3_training_recipes() -> None:
     backend = load_backend("solar_video")
     actual = set()
     paths = sorted(H3_RECIPES.glob("*.yaml"))
-    assert len(paths) == 7
+    assert len(paths) == 10
+    assert len([p for p in paths if "lora384" in p.name]) == 7
     for path in paths:
         config = load_config(path).values
         backend.validate_config(config)
@@ -154,7 +155,11 @@ def test_recipe_parallelism_follows_shot_mode(path: Path) -> None:
     raw["data"]["shot_mode"] = "multi"
     assert validate_config(raw).sequence_parallel_size == 8
     raw["data"]["shot_mode"] = "single"
-    assert validate_config(raw).sequence_parallel_size == single_sp
+    if raw["train"].get("whole_group_causal"):
+        with pytest.raises(ConfigurationError, match="multi-shot"):
+            validate_config(raw)
+    else:
+        assert validate_config(raw).sequence_parallel_size == single_sp
 
 
 def test_explicit_sp_overrides_default_and_preserves_resolved_config(tmp_path: Path) -> None:

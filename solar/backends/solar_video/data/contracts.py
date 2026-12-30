@@ -38,6 +38,7 @@ class PreencodedSample:
     i2va_tags: Any | None = None
     i2va_anchor_latents: Any | None = None
     segments: SegmentSpec | None = None
+    clip_frame_count: int | None = None
 
     @property
     def has_anchor(self) -> bool:
@@ -445,6 +446,7 @@ def parse_sample_tensors(
         audio_latents=audio_latents,
         audio_valid_fraction=audio_valid,
         caption=str(meta_map.get("caption", "")),
+        clip_frame_count=meta_map.get("clip_frame_count"),
         cond_mode=norm_mode,
         t2va_embeds=t2_prompt,
         t2va_tags=t2_tags,

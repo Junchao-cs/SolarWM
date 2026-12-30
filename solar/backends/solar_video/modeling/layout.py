@@ -942,6 +942,7 @@ def build_causal_joint_layout(
     current_only: bool = False,
     num_clean_chunks: int | None = None,
     lower_triangular: bool = False,
+    whole_group_causal: bool = False,
     height: int = 48,
     width: int = 84,
     max_prior_clean_chunks: int = 8,
@@ -1080,6 +1081,17 @@ def build_causal_joint_layout(
             for k in range(chunks)
             if np.any((roles == role) & (ids == k))
         )
+    if whole_group_causal:
+        if not segments.text_lengths or segments.video_offset or segments.audio_offset:
+            raise ValueError("Whole-group attention requires independent prompts and a full prefix")
+        if not current_only and (not lower_triangular or num_clean_chunks != chunks - 1):
+            raise ValueError("Whole-group attention requires a single target without a clean copy")
+        if compact_clean_history or history_routing_top_k is not None:
+            raise ValueError("Whole-group attention must retain the complete history")
+        # A single contiguous joint group per time interval makes each query
+        # block read exactly the prefix through its own group. Output indices
+        # below restore native H3 modality order, including both audio channels.
+        ordered = [np.flatnonzero(ids == k) for k in range(chunks)]
     permutation = np.concatenate(ordered)
     inverse = np.argsort(permutation)
     roles = roles[permutation]
@@ -1087,21 +1099,25 @@ def build_causal_joint_layout(
     video = inverse[video]
 
     eff_plan_prior = chunks if rolling_compact else max_prior_clean_chunks
-    plan = (
-        build_block_lower_triangular_plan(
-            roles,
-            ids,
-            max_prior_chunks=max_prior_clean_chunks,
-            history_routing_top_k=history_routing_top_k,
+    if whole_group_causal:
+        edges = np.cumsum([0, *map(len, ordered)]).tolist()
+        plan = SegmentPlan(tuple((a, b, ((0, b),), (), None) for a, b in pairwise(edges)), len(ids))
+    else:
+        plan = (
+            build_block_lower_triangular_plan(
+                roles,
+                ids,
+                max_prior_chunks=max_prior_clean_chunks,
+                history_routing_top_k=history_routing_top_k,
+            )
+            if lower_triangular
+            else build_causal_attention_plan(
+                roles,
+                ids,
+                max_prior_clean_chunks=eff_plan_prior,
+                history_routing_top_k=history_routing_top_k,
+            )
         )
-        if lower_triangular
-        else build_causal_attention_plan(
-            roles,
-            ids,
-            max_prior_clean_chunks=eff_plan_prior,
-            history_routing_top_k=history_routing_top_k,
-        )
-    )
 
     return CausalJointLayout(
         positions=base.position_ids[origin][permutation],
@@ -1290,6 +1306,7 @@ def build_packed_causal_joint_layout(
     ],
     *,
     forcing_mode: str = "upgraded_df",
+    whole_group_causal: bool = False,
     height: int = 48,
     width: int = 84,
     max_prior_clean_chunks: int = 8,
@@ -1311,6 +1328,8 @@ def build_packed_causal_joint_layout(
     if not samples:
         raise ValueError("build_packed_causal_joint_layout requires at least one sample")
     mode = str(forcing_mode).strip().lower()
+    if whole_group_causal and mode != "single_chunk_tf":
+        raise ValueError("Whole-group attention only supports single_chunk_tf")
     rp = (height // patch_size[1]) * (width // patch_size[2])
 
     sub_layouts: list[CausalJointLayout] = []
@@ -1346,6 +1365,7 @@ def build_packed_causal_joint_layout(
                 chunks=k + 1,
                 num_clean_chunks=k,
                 lower_triangular=True,
+                whole_group_causal=whole_group_causal,
                 height=height,
                 width=width,
                 max_prior_clean_chunks=max_prior_clean_chunks,

@@ -201,6 +201,7 @@ def wrap_fsdp(
     saved_attention_blocks: int | None = None,
     no_ac_blocks: int | None = None,
     activation_checkpointing: bool | None = None,
+    full: bool = False,
 ) -> Any:
     """Apply FSDP sharding and inner non-reentrant block activation checkpointing."""
 
@@ -232,7 +233,7 @@ def wrap_fsdp(
         dist.is_available()
         and dist.is_initialized()
         and dist.get_world_size() > 1
-        and getattr(device, "type", "cpu") == "cuda"
+        and (full or getattr(device, "type", "cpu") == "cuda")
     )
     if not use_dist_fsdp:
         if use_ckpt:
@@ -281,6 +282,30 @@ def wrap_fsdp(
         if block_cls
         else None
     )
+
+    if full:
+        # Mixed native dtypes cannot share a FlatParameter. Each FP32 projection
+        # is a separately invoked module, so wrap it outside the BF16 block stack.
+        owners = {
+            id(module)
+            for name, module in base.named_modules()
+            if name
+            in (
+                "proj_in",
+                "audio_proj_in",
+                "proj_out",
+                "audio_proj_out",
+                "time_embedder",
+                "delta_embedding",
+                "norm_out",
+            )
+            and any(True for _ in module.parameters())
+        }
+
+        def full_policy(module: Any, recurse: bool, nonwrapped_numel: int) -> bool:
+            return recurse or type(module) in block_cls or id(module) in owners
+
+        wrap_policy = full_policy
 
     reduce_name = fsdp_cfg.get("reduce_dtype", "float32")
     reduce_dtype = getattr(torch, str(reduce_name)) if reduce_name else torch.float32

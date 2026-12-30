@@ -304,7 +304,10 @@ def _sp2_worker(
             sample_noise_seeds=[501, 502],
             pad_to_tokens=pad_to,
         )
-        (loss * 0.5).backward()
+        from solar.backends.solar_video.training.trainer import checked_backward, update_factors
+
+        factors, _ = update_factors([len(samples)], len(samples), 0, loss.device)
+        checked_backward(loss, factors[0], 1)
         sync_lora_gradients(lora.parameters)
         if rank == 0:
             torch.save(
@@ -366,7 +369,7 @@ def test_ulysses_sp2_packed_variable_length_matches_sp1(tmp_path: Path, pad_extr
     assert pytest.approx(sp2_payload["loss"], rel=1e-5, abs=1e-5) == float(loss_sp1.item())
     for key, ref_g in sp1_grads.items():
         observed = sp2_payload["grads"][key]
-        assert torch.allclose(observed * 2.0, ref_g, atol=1e-4, rtol=1e-4), (
+        assert torch.allclose(observed, ref_g, atol=1e-4, rtol=1e-4), (
             f"SP2 gradient mismatch at {key}"
         )
 

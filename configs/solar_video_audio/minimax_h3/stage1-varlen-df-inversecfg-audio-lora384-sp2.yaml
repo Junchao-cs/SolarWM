@@ -138,6 +138,7 @@ train:
     buffer_dtype: null
     frozen_base_shard_size: 8
 validation:
+  media_samples_per_mode: 2
   sample_count: 128
   selection_seed: 42
   noise_seed: 42
